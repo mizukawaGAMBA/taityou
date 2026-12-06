@@ -273,7 +273,7 @@ function toCell(v) {
  * 日付は「論理日」(午前4時区切り)の "YYYY-MM-DD" 文字列。時刻は "HH:MM"。
  * ===================================================================== */
 var Core = (function () {
-  var VERSION = 19;
+  var VERSION = 20;
   var IMAGE_PARTS = 10;       // 1 枚の画像を最大 10 個のセルに分けて入れる
   var IMAGE_CHUNK = 40000;    // 1 セルに入れる文字数(セルの上限は 50,000 文字)
   var IMAGE_META_COLS = 7;    // 画像の表の、データ以外の列の数
@@ -321,7 +321,11 @@ var Core = (function () {
     strive_ref:   refCols,
     // StrivePD のスクショの元のファイルの指紋(SHA-256)。kind = patient(本人の分)か ref(比較用)。
     // 同じ画像が、本人の分と比較用の両方に入らないように確かめる(同じ所に 2 回入るのも止める)
-    shot_hash:    ['hash', 'kind', 'id', 'created_at']
+    shot_hash:    ['hash', 'kind', 'id', 'created_at'],
+    // StrivePD のスクショに写っている日付(iPhone の中で画面の文字を読んだ結果か、記録する人が直した日付)。
+    // kind = patient(本人の分)か ref(比較用)、skind = day(日の画面)・week(週の画面)・range(2週間など)、sdate〜sto = 写っている期間、
+    // smon = 日の画面の「モニタリング時間」(分。-1 = 読めなかった、空 = まだ読んでいない)。同じ日の画像が 2 枚以上ある時は、smon の長い方を使う
+    shot_date:    ['id', 'kind', 'sdate', 'sto', 'skind', 'smon', 'by', 'updated_at']
   };
 
   var DEFAULT_SETTINGS = {
@@ -570,7 +574,7 @@ var Core = (function () {
   }
 
   // ---------- StrivePD のスクショ ----------
-  var STRIVE_FULL = 8;        // 1 週間分 = 「週」の画面 1 枚 + 「日」の画面 7 枚。そろったら送り終わり
+  var STRIVE_FULL = 7;        // 1 週間分 = 「日」の画面(月〜日)7 枚。そろったら送り終わり(「週」の画面は要らない。送られたら残すが数えない)
   var STRIVE_WEEK_MAX = 48;   // 1 週間に入れられる枚数(本人が一度に送れる 24 枚 + 足した分や選びまちがいの分)
   var STRIVE_MAX = 600;       // 全部で入れられる枚数(古い週は記録する人が消せる)
   var STRIVE_BACK = 8;        // あとから足せるのは、送ってもらう週を入れて 8 週間前まで
@@ -616,6 +620,57 @@ var Core = (function () {
     return hash;
   }
   function weekStart(ds) { return addDays(ds, -((dowOf(ds) + 6) % 7)); } // その日を含む週(月〜日)の月曜日
+  // 画面の文字から読んだ日付(skind / sdate / sto)を確かめる。おかしければ null(日付なしとして扱う)
+  var SHOT_PAST = 400; // 読んだ日付として受け付けるのは、きょうから 400 日前まで
+  function shotMon(v) { var n = toInt(v); return n === null || n < -1 || n > 1440 ? null : n; } // モニタリング時間(分)。-1 = 読めなかった
+  function shotDateFrom(q, today) {
+    var k = toStr(q && q.skind), a = toStr(q && q.sdate), b = toStr(q && q.sto) || a;
+    if (!isDateStr(a) || !isDateStr(b) || b < a) return null;
+    if (a > addDays(today, 1) || a < addDays(today, -SHOT_PAST)) return null;
+    if (k === 'day') return { skind: 'day', sdate: a, sto: a, smon: shotMon(q.smon) };
+    if (k === 'week' && dowOf(a) === 1 && b === addDays(a, 6)) return { skind: 'week', sdate: a, sto: b, smon: null };
+    if ((k === 'week' || k === 'range') && daysBetween(a, b) <= 100) return { skind: 'range', sdate: a, sto: b, smon: null };
+    return null;
+  }
+  // 画像の id → 写っている日付(後から書いたものが勝つ)
+  function shotInfo(store, kind) {
+    var map = {};
+    store.all('shot_date').forEach(function (r) {
+      if (toStr(r.kind) !== kind || !toStr(r.id)) return;
+      map[toStr(r.id)] = { sdate: toStr(r.sdate), sto: toStr(r.sto), skind: toStr(r.skind), smon: shotMon(r.smon) };
+    });
+    return map;
+  }
+  // 日付を付ける。同じ日の「日」の画面が 2 枚以上ある時は、モニタリング時間の長い方(同じなら新しい方)を adopt(採用)にする
+  function withInfo(items, info) {
+    var best = {};
+    items.forEach(function (r) {
+      var i = info[r.id] || {};
+      r.sdate = i.sdate || ''; r.sto = i.sto || ''; r.skind = i.skind || ''; r.smon = i.smon === undefined ? null : i.smon;
+      if (r.skind !== 'day') return;
+      var b = best[r.sdate], m = r.smon === null ? -1 : r.smon, bm = b ? (b.smon === null ? -1 : b.smon) : -2;
+      if (!b || m > bm || (m === bm && r.created_at >= b.created_at)) best[r.sdate] = r; // 同じなら後から入れた方
+    });
+    items.forEach(function (r) { r.adopt = r.skind !== 'day' || best[r.sdate] === r ? 1 : 0; });
+    return items;
+  }
+  function putShotDate(store, env, kind, id, d, by) {
+    var row = { id: id, kind: kind, sdate: d ? d.sdate : '', sto: d ? d.sto : '', skind: d ? d.skind : '', smon: d && d.smon !== null && d.smon !== undefined ? d.smon : '', by: by, updated_at: env.now() };
+    if (findOne(store.all('shot_date'), 'id', id)) store.update('shot_date', 'id', id, row); else store.insert('shot_date', row);
+  }
+  // その週の「そろった画面の数」: 日の画面は日付ごとに 1 つ(同じ日を撮り直しても 1 つ)、日付の分からない画像は 1 枚ずつ。7 でそろう(週の画面は数えない)
+  function weekCover(items, info, week) {
+    var days = {}, wk = false, unknown = 0;
+    items.forEach(function (r) {
+      if (r.week !== week) return;
+      var i = info[r.id];
+      if (!i || !i.skind) { unknown++; return; }
+      if (i.skind === 'day' && i.sdate >= week && i.sdate <= addDays(week, 6)) days[i.sdate] = 1;
+      else if (i.skind === 'week' && i.sdate === week) wk = true;
+    });
+    var d = Object.keys(days).sort();
+    return { days: d, week: wk, unknown: unknown, slots: d.length + unknown };
+  }
   function normStrive(r) {
     return { id: toStr(r.id), week: toStr(r.week), name: toStr(r.name), mime: toStr(r.mime), w: toInt(r.w), h: toInt(r.h),
       by: toStr(r.by), created_at: toStr(r.created_at), deleted: truthy(r.deleted) ? 1 : 0 };
@@ -648,10 +703,11 @@ var Core = (function () {
     var on = s.strive_on === '1';
     var base = { on: on, week: week, to: addDays(week, 6), full: STRIVE_FULL, sunday: dowOf(today) === 0, asked: s.strive_ask === today, back: STRIVE_BACK };
     var done = isDateStr(s.strive_done_week) && s.strive_done_week >= week;
-    var stamps = stampsOf(s), seen = {}, count = 0;
-    striveMeta(store).forEach(function (r) { if (r.week === week) count++; if (r.by === 'patient') seen[r.week] = 1; });
+    var stamps = stampsOf(s), seen = {}, count = 0, meta = striveMeta(store);
+    meta.forEach(function (r) { if (r.week === week) count++; if (r.by === 'patient') seen[r.week] = 1; });
     Object.keys(stamps).forEach(function (w) { seen[w] = 1; });
     base.count = count; base.done = done;
+    base.cover = weekCover(meta, shotInfo(store, 'patient'), week); // 送ってもらう週の、そろった画面(月〜日と週)
     base.show = on && !done && (base.sunday || base.asked);
     base.weeks_n = Object.keys(seen).filter(function (w) { return w < week || (w === week && (done || stamps[w])); }).length;
     base.ask_msg = weekPick(msgLines(s.strive_ask_msg), week) || '';
@@ -1588,8 +1644,10 @@ var Core = (function () {
     var cells = shotCells(req.data);
     var s = getSettings(store);
     var target = striveWeek(env.today());
-    var week = target;
-    if (!isBlank(req.week) && req.week !== target) {
+    // 画面の文字から日付を読めていれば、その日を含む週に入れる(いつの画面でも)。読めなければ、選んだ週か送ってもらう週
+    var sd = shotDateFrom(req, env.today());
+    var week = sd ? weekStart(sd.sdate) : target;
+    if (!sd && !isBlank(req.week) && req.week !== target) {
       if (!striveWeekOk(req.week, target)) throw fail('bad_request', 'この週には足せません(' + STRIVE_BACK + '週間前までの、月曜日から始まる週)');
       week = req.week;
     }
@@ -1598,15 +1656,21 @@ var Core = (function () {
     var n = all.filter(function (r) { return r.week === week; }).length;
     if (n >= STRIVE_WEEK_MAX) throw fail('too_many', 'この週の分は ' + STRIVE_WEEK_MAX + ' 枚までです');
     var hash = checkShotHash(store, req.hash, 'patient');
+    var info = shotInfo(store, 'patient');
+    var before = weekCover(all, info, week).slots;
     var row = { id: env.uuid(), week: week, name: toStr(req.name).trim().slice(0, 40), mime: cells.mime, w: toInt(req.w), h: toInt(req.h),
       by: device.role, created_at: env.now(), deleted: 0 };
     for (var i = 0; i < IMAGE_PARTS; i++) row['d' + i] = cells['d' + i];
     store.insert('strive', row);
     if (hash) store.insert('shot_hash', { hash: hash, kind: 'patient', id: row.id, created_at: row.created_at });
+    if (sd) { putShotDate(store, env, 'patient', row.id, sd, device.role); info[row.id] = sd; }
+    var after = weekCover(all.concat([normStrive(row)]), info, week).slots;
     var isTarget = week === target;
-    var finished = isTarget ? isDateStr(s.strive_done_week) && s.strive_done_week >= week : (n >= STRIVE_FULL || !!stampsOf(s)[week]);
-    var thanks = !finished && n + 1 >= STRIVE_FULL ? finishStrive(store, s, env, device, week, isTarget) : null;
-    return { ok: true, item: normStrive(row), strive: striveStatus(store, s, env), thanks: thanks };
+    var finished = isTarget ? isDateStr(s.strive_done_week) && s.strive_done_week >= week : (before >= STRIVE_FULL || !!stampsOf(s)[week]);
+    var thanks = !finished && after >= STRIVE_FULL ? finishStrive(store, s, env, device, week, isTarget) : null;
+    var item = normStrive(row);
+    item.sdate = sd ? sd.sdate : ''; item.sto = sd ? sd.sto : ''; item.skind = sd ? sd.skind : ''; item.smon = sd ? sd.smon : null;
+    return { ok: true, item: item, strive: striveStatus(store, s, env), thanks: thanks };
   };
 
   // 「これでおしまい」(8 枚そろわなくても送り終わりにする)
@@ -1622,7 +1686,7 @@ var Core = (function () {
   // 届いたスクショの一覧(画像のデータは入れない。古い順)と、本人に届けたお礼のスタンプの控え
   actions.striveList = function (req, store, env, device) {
     var s = getSettings(store);
-    var items = striveMeta(store).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
+    var items = withInfo(striveMeta(store), shotInfo(store, 'patient')).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
     return { ok: true, items: items, stamps: stampsOf(s), strive: striveStatus(store, s, env) };
   };
 
@@ -1657,6 +1721,27 @@ var Core = (function () {
     ids.forEach(function (id) { if (store.update('strive', 'id', id, patch)) n++; });
     if (!n && !isDateStr(req.week)) throw fail('not_found', '画像が見つかりません');
     return { ok: true, deleted: n };
+  };
+
+  // ---------- StrivePD のスクショの日付を入れる・直す(記録する人だけ) ----------
+  // kind = patient(本人の分)か ref(比較用)。skind = '' なら「日付なし」に戻す。日付から週(月曜日)も入れ直す
+  actions.shotDate = function (req, store, env, device) {
+    var kind = req.kind === 'ref' ? 'ref' : 'patient';
+    var table = kind === 'ref' ? 'strive_ref' : 'strive';
+    var id = toStr(req.id);
+    var cur = id ? (kind === 'ref' ? refMeta(store) : striveMeta(store)).filter(function (r) { return r.id === id; })[0] : null;
+    if (!cur) throw fail('not_found', '画像が見つかりません');
+    var sd = null;
+    if (toStr(req.skind)) {
+      sd = shotDateFrom(req, env.today());
+      if (!sd) throw fail('bad_request', '日付が正しくありません(きょうから ' + SHOT_PAST + ' 日前まで。週は月曜日から日曜日)');
+      var old = shotInfo(store, kind)[id];
+      if (sd.skind === 'day' && sd.smon === null && old && old.smon !== null) sd.smon = old.smon; // 読んであるモニタリング時間はそのまま
+    }
+    putShotDate(store, env, kind, id, sd, req.auto ? 'ocr' : device.role);
+    var week = sd ? weekStart(sd.sdate) : cur.week;
+    if (week !== cur.week) store.update(table, 'id', id, { week: week });
+    return { ok: true, id: id, week: week, sdate: sd ? sd.sdate : '', sto: sd ? sd.sto : '', skind: sd ? sd.skind : '', smon: sd ? sd.smon : null };
   };
 
   // ---------- StrivePD のアップ画面を保存する(組み合わせ screens と、カレンダーの指定 days) ----------
@@ -1695,8 +1780,9 @@ var Core = (function () {
     if (req.confirm !== 'self') throw fail('confirm_needed', '比較用に入れる時は、「私の StrivePD の画面です」を確かめてから送ってください');
     var cells = shotCells(req.data);
     var target = striveWeek(env.today()), cur = weekStart(env.today());
-    var week = isBlank(req.week) ? target : req.week;
-    if (!(isDateStr(week) && dowOf(week) === 1 && week <= cur && week >= addDays(target, -7 * (STRIVE_BACK - 1)))) {
+    var sd = shotDateFrom(req, env.today()); // 画面の文字から読んだ日付があれば、その日を含む週に入れる
+    var week = sd ? weekStart(sd.sdate) : isBlank(req.week) ? target : req.week;
+    if (!sd && !(isDateStr(week) && dowOf(week) === 1 && week <= cur && week >= addDays(target, -7 * (STRIVE_BACK - 1)))) {
       throw fail('bad_request', 'この週には入れられません(' + STRIVE_BACK + '週間前から今週までの、月曜日から始まる週)');
     }
     var all = refMeta(store);
@@ -1708,11 +1794,14 @@ var Core = (function () {
     for (var i = 0; i < IMAGE_PARTS; i++) row['d' + i] = cells['d' + i];
     store.insert('strive_ref', row);
     if (hash) store.insert('shot_hash', { hash: hash, kind: 'ref', id: row.id, created_at: row.created_at });
-    return { ok: true, item: normRef(row) };
+    if (sd) putShotDate(store, env, 'ref', row.id, sd, device.role);
+    var item = normRef(row);
+    item.sdate = sd ? sd.sdate : ''; item.sto = sd ? sd.sto : ''; item.skind = sd ? sd.skind : ''; item.smon = sd ? sd.smon : null;
+    return { ok: true, item: item };
   };
   // 比較用の一覧(画像のデータは入れない。古い順)。target = 送ってもらう週、cur = きょうを含む週、back = さかのぼれる週の数
   actions.refList = function (req, store, env, device) {
-    var items = refMeta(store).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
+    var items = withInfo(refMeta(store), shotInfo(store, 'ref')).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
     return { ok: true, items: items, target: striveWeek(env.today()), cur: weekStart(env.today()), back: STRIVE_BACK };
   };
   actions.getRef = function (req, store, env, device) {
@@ -1744,7 +1833,7 @@ var Core = (function () {
     patient:   ['me', 'room', 'seenReactions', 'consentHealth', 'getImage', 'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete'],
     supporter: ['me', 'state', 'saveObs', 'addMemo', 'updateMemo', 'deleteMemo', 'react', 'reactions', 'getSettings', 'saveSettings', 'report',
                 'createKey', 'consentHealth', 'getImage', 'uploadImage', 'deleteImage', 'saveImageConfig', 'saveWeather',
-                'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete', 'refUpload', 'refList', 'getRef', 'refDelete', 'saveScreens'],
+                'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete', 'refUpload', 'refList', 'getRef', 'refDelete', 'saveScreens', 'shotDate'],
     health:    ['health', 'need']
   };
 

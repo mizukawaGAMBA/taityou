@@ -739,9 +739,9 @@
       <h2>📷 StrivePD の しゃしん <span class="link">${jpShort(st.week)}〜${jpShort(st.to)}</span></h2>
       ${sb ? screenVisual(sb.images) : ''}
       ${msg ? `<div class="bubble reaction ask-msg"><span class="from">${esc(st.from || '家族')}さんから</span>${msgHtml(msg)}</div>` : ''}
-      <p>「週」の画面を 1まい と、「日」の画面を 月〜日の 7まい。スクリーンショットを えらんで、くまに とどけてね。<small class="muted">(いちどに ${SHOT_BATCH}まい まで)</small></p>
+      <p>「日」の画面を 月〜日の 7まい。スクリーンショットを えらんで、くまに とどけてね。日よう日の 分も、そのまま おくって だいじょうぶ。<small class="muted">(いちどに ${SHOT_BATCH}まい まで)</small></p>
       ${striveProg ? patProg() : shotPicker(n ? 'しゃしんを たす' : 'しゃしんを えらぶ', n ? 'outline big' : 'primary big')}
-      ${n && !striveProg ? `<p class="strive-count">いま <b>${n}</b>まい とどいているよ</p>
+      ${n && !striveProg ? `<p class="strive-count">いま とどいている 画面</p><div class="strive-cover">${coverChips(st.cover, st.week, true)}</div>
         <button class="btn primary" data-act="strive-done">これで おしまい</button><p class="help center">たりなくても だいじょうぶ。</p>` : ''}
       <button class="btn ghost" data-act="pstrive">これまでの しゃしん・スタンプ ›</button>
     </section>`;
@@ -813,11 +813,132 @@
   const screenThumb = (part) => (part && part.images && part.images[0] ? reactionVisual({ image: part.images[0] }) : '<span class="remoji">💬</span>');
   const shortMsg = (m) => { const t = String(m || '').split('\n')[0]; return t.length > 22 ? t.slice(0, 22) + '…' : t; };
 
+  /* ---- StrivePD のスクショに写っている日付を読む ----
+   * この iPhone の中で画面の文字を読む(Tesseract.js。画像は外に送らない)。読むのは日付の行のあたりだけ。
+   * 「日」の画面は「火 11月 24」(年なし)、「週」の画面は「11月 23 - 11月 29, 2026」。読めなければ null(記録する人が直せる) */
+  const OCR_LIB = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js';
+  const OCR_OPT = { workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/worker.min.js',
+    corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@6.0.0', langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/jpn@1.0.0/4.0.0_best_int' };
+  let ocrWorker = null, ocrLoading = null, ocrBroken = 0;
+  const withTimeout = (pr, ms) => Promise.race([pr, new Promise((res, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+  function ocrReady() {
+    if (ocrWorker) return Promise.resolve(ocrWorker);
+    if (!ocrLoading) {
+      ocrLoading = (async () => {
+        if (!window.Tesseract) await new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = OCR_LIB; sc.onload = res; sc.onerror = () => rej(new Error('lib')); document.head.appendChild(sc); });
+        ocrWorker = await window.Tesseract.createWorker('jpn', 1, OCR_OPT);
+        return ocrWorker;
+      })().catch((e) => { ocrLoading = null; throw e; });
+    }
+    return ocrLoading;
+  }
+  async function readShotDate(img) {
+    if (ocrBroken && Date.now() - ocrBroken < 300000) return null; // 読み込めなかった時は 5 分間あきらめる(送るのは止めない)
+    try {
+      const w = await withTimeout(ocrReady(), 60000);
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const y0 = Math.round(H * 0.24), y1 = Math.round(H * 0.42), x1 = Math.round(W * 0.8);
+      const cw = 900, ch = Math.max(1, Math.round((y1 - y0) * cw / x1));
+      const c = document.createElement('canvas'); c.width = cw; c.height = ch;
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, y0, x1, y1 - y0, 0, 0, cw, ch);
+      const r = await withTimeout(w.recognize(c), 30000);
+      const d = parseShotDate(r && r.data ? r.data.text : '', logicalToday());
+      if (d && d.skind === 'day') { // 「モニタリング時間 23時間43分」(その日のデータの量。同じ日の画像を選ぶのに使う)
+        const m0 = Math.round(H * 0.58), m1 = Math.round(H * 0.72);
+        const mh = Math.max(1, Math.round((m1 - m0) * cw / W));
+        const c2 = document.createElement('canvas'); c2.width = cw; c2.height = mh;
+        const x2 = c2.getContext('2d'); x2.fillStyle = '#fff'; x2.fillRect(0, 0, cw, mh); x2.drawImage(img, 0, m0, W, m1 - m0, 0, 0, cw, mh);
+        try { const r2 = await withTimeout(w.recognize(c2), 30000); const mn = parseShotMon(r2 && r2.data ? r2.data.text : ''); d.smon = mn === null ? -1 : mn; } catch (e2) { d.smon = -1; }
+      }
+      return d;
+    } catch (e) {
+      ocrBroken = Date.now();
+      return null;
+    }
+  }
+  /* shot-date:start — 読んだ文字から日付を取り出す。dev/test-api.js で、本物の画面を読んだ文字で確かめている */
+  function parseShotDate(text, today) {
+    var t = String(text || '').replace(/[０-９]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); })
+      .replace(/[‐－–—―ー〜~]/g, '-').replace(/[，、]/g, ',').replace(/\s+/g, ' ');
+    var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+    var utc = function (ds) { return Date.UTC(+ds.slice(0, 4), +ds.slice(5, 7) - 1, +ds.slice(8, 10)); };
+    var ymd = function (y, m, d) { var x = new Date(Date.UTC(y, m - 1, d)); return x.getUTCFullYear() === y && x.getUTCMonth() === m - 1 && x.getUTCDate() === d ? y + '-' + p2(m) + '-' + p2(d) : ''; };
+    var r = /(\d{1,2}) ?月 ?(\d{1,2}) ?- ?(\d{1,2}) ?月 ?(\d{1,2}) ?, ?(\d{4})/.exec(t);
+    if (r) {
+      var y2 = +r[5], m1 = +r[1], m2 = +r[3];
+      var from = ymd(m1 > m2 ? y2 - 1 : y2, m1, +r[2]), to = ymd(y2, m2, +r[4]);
+      if (from && to && from <= to) {
+        var n = Math.round((utc(to) - utc(from)) / 86400000) + 1;
+        return { skind: n === 7 && new Date(utc(from)).getUTCDay() === 1 ? 'week' : 'range', sdate: from, sto: to };
+      }
+    }
+    var d = /([日月火水木金土]) ?(\d{1,2}) ?月 ?(\d{1,2})(?!\d)/.exec(t);
+    if (d) {
+      var wd = '日月火水木金土'.indexOf(d[1]), mm = +d[2], dd = +d[3], ty = +today.slice(0, 4), lim = utc(today) + 86400000, best = '', any = '';
+      for (var y = ty; y >= ty - 2; y--) { // 年は書いていないので、きょうまでで曜日の合う、いちばん近い年
+        var s1 = ymd(y, mm, dd);
+        if (!s1 || utc(s1) > lim) continue;
+        if (!any) any = s1;
+        if (new Date(utc(s1)).getUTCDay() === wd) { best = s1; break; }
+      }
+      if (best || any) return { skind: 'day', sdate: best || any, sto: best || any };
+    }
+    return null;
+  }
+  // 「モニタリング時間 8時間24分」→ 504(分)。読めなければ null
+  function parseShotMon(text) {
+    var t = String(text || '').replace(/[０-９]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); }).replace(/\s+/g, '');
+    var m = /モニタリング時間(?:(\d{1,2})時間)?(?:(\d{1,2})分)?/.exec(t);
+    if (!m || (m[1] === undefined && m[2] === undefined)) {
+      var all = t.match(/(\d{1,2})時間(\d{1,2})分/g);
+      if (!all) return null;
+      m = /(\d{1,2})時間(\d{1,2})分/.exec(all[all.length - 1]);
+    }
+    var n = (m[1] ? +m[1] : 0) * 60 + (m[2] ? +m[2] : 0);
+    return n >= 0 && n <= 1440 ? n : null;
+  }
+  /* shot-date:end */
+  // 写っている日付の見出し(pat = 本人の画面のことば)
+  function shotLabel(m, pat) {
+    if (m.skind === 'day') return `${jpShort(m.sdate)}(${DOW[dowOf(m.sdate)]})`;
+    if (m.skind === 'week') return pat ? `${jpShort(m.sdate)}〜 しゅう` : `${jpShort(m.sdate)}〜${jpShort(m.sto)} 週`;
+    if (m.skind === 'range') return `${jpShort(m.sdate)}〜${jpShort(m.sto)}`;
+    return pat ? 'ひづけ ?' : '日付なし';
+  }
+  // 記録する人の画面の見出し: 同じ日の画像が 2 枚以上ある時は「採用」(モニタリング時間の長い方)か「控え」も付ける
+  function shotLabelSup(m, items) {
+    const many = m.skind === 'day' && items.filter((x) => x.skind === 'day' && x.sdate === m.sdate).length > 1;
+    return shotLabel(m) + (many ? (m.adopt ? ' 採用' : ' 控え') : '');
+  }
+  const monText = (n) => (n === null || n === undefined ? '' : n < 0 ? '読めませんでした' : `${Math.floor(n / 60)}時間${n % 60}分`);
+  // 写っている日付の順(日の画面 → 週の画面 → そのほか → 日付なし。同じ日は送った順)
+  const KIND_ORDER = { day: 0, week: 1, range: 2 };
+  const sortShots = (items) => items.slice().sort((a, b) => {
+    const ka = a.skind in KIND_ORDER ? KIND_ORDER[a.skind] : 3, kb = b.skind in KIND_ORDER ? KIND_ORDER[b.skind] : 3;
+    return ka !== kb ? ka - kb : (a.sdate || '') !== (b.sdate || '') ? ((a.sdate || '') < (b.sdate || '') ? -1 : 1) : (a.created_at < b.created_at ? -1 : 1);
+  });
+  // その週のそろった画面(サーバーの weekCover と同じ数え方)
+  function coverOf(items, week) {
+    const days = new Set(), end = addDays(week, 6);
+    let wk = false, unknown = 0;
+    items.forEach((m) => {
+      if (!m.skind) unknown++;
+      else if (m.skind === 'day' && m.sdate >= week && m.sdate <= end) days.add(m.sdate);
+      else if (m.skind === 'week' && m.sdate === week) wk = true;
+    });
+    return { days: Array.from(days), week: wk, unknown, slots: days.size + unknown }; // 週の画面は数えない
+  }
+  // 月〜日と週の印(届いている画面に ✓ の色)
+  function coverChips(cv, week, pat) {
+    cv = cv || {};
+    const have = new Set(cv.days || []);
+    const chips = ['月', '火', '水', '木', '金', '土', '日'].map((n, i) => { const d = addDays(week, i); return `<i class="${have.has(d) ? 'on' : ''}">${n}</i>`; }).join('');
+    return `<span class="cover" role="img" aria-label="${pat ? 'とどいている 画面' : '届いている画面'}: ${['月', '火', '水', '木', '金', '土', '日'].filter((n, i) => have.has(addDays(week, i))).join('・') || 'なし'}">${chips}${cv.unknown ? `<small>${pat ? 'ひづけ ?' : '日付なし'} ${cv.unknown}</small>` : ''}</span>`;
+  }
+
   /* ---- 本人: これまでの StrivePD のしゃしん・もらったスタンプ・あとから足す ----
    * スタンプ帳は、本人が届けてくれた週が増えていくだけ(届かなかった週は出さない。続けた週の数も数えない) */
   const STAMP_DEF = '💮'; // お礼のスタンプの控えがない週(お礼を選ぶ前の週など)
-  const PAT_BACK = 4;     // 本人が選べる週(送ってもらう週と、その前の 3 週)
-  let pAddWeek = '';      // 「しゃしんを たす」で選んでいる週
   let pStampSel = '';     // 押して、ことばを出しているスタンプの週
   // 送った日ごとの枚数(古い順) [{ d: '12/6', n: 8 }]
   function upDays(items) {
@@ -843,37 +964,32 @@
     const bubble = !sel ? '' : t
       ? `<div class="bubble reaction stamp-msg"><span class="from">${esc(t.from || st.from || '家族')}さんから(${weekLabel(sel)}の おれい)</span>${reactionVisual(t, 'in-bubble')} ${esc(t.label)}${t.message ? '<br>' + esc(t.message) : ''}</div>`
       : `<div class="bubble stamp-msg"><span class="from">くまから(${weekLabel(sel)})</span>この週の分も、とどけてくれて ありがとう。</div>`;
-    const weeks = [];
-    for (let i = 0; i < PAT_BACK; i++) weeks.push(addDays(st.week, -7 * i));
-    const addW = weeks.includes(pAddWeek) ? pAddWeek : st.week;
-    const chips = weeks.map((w, i) => `<button class="chip-btn ${w === addW ? 'sel' : ''}" data-act="padd-week" data-week="${w}" aria-pressed="${w === addW}">${weekLabel(w)}${i === 0 ? '<small>こんかいの分</small>' : ''}</button>`).join('');
     const by = {};
     items.forEach((m) => { (by[m.week] = by[m.week] || []).push(m); });
     const hist = Object.keys(by).sort().reverse().map((w) => {
       const days = upDays(by[w]).map((x) => `${x.d}(${x.n}まい)`).join('・');
-      return `<li><button class="strive-week" data-act="pweek" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b>${w === st.week ? ' <small class="muted">こんかいの分</small>' : ''}<br><small class="muted">おくった日 ${days}</small></span><span>${by[w].length}まい</span>${stamps[w] ? reactionVisual(stamps[w], 'mini') : ''}<span class="muted" aria-hidden="true">›</span></button></li>`;
+      return `<li><button class="strive-week" data-act="pweek" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b>${w === st.week ? ' <small class="muted">こんかいの分</small>' : ''}<br>${coverChips(coverOf(by[w], w), w, true)}<br><small class="muted">おくった日 ${days}</small></span><span>${by[w].length}まい</span>${stamps[w] ? reactionVisual(stamps[w], 'mini') : ''}<span class="muted" aria-hidden="true">›</span></button></li>`;
     }).join('');
     return wrapSheet(`<div class="pstrive"><h3>📷 StrivePD の しゃしん</h3>
       <section class="pbox"><h4>もらった スタンプ</h4>
         ${dw.length ? `<p class="small">これまでに <b>${dw.length}</b>しゅうぶん とどけてくれたよ。スタンプを おすと、ことばが みられるよ。</p><div class="img-grid stamp-grid">${cells}</div>${bubble}`
           : '<p class="small">しゃしんを とどけると、ここに スタンプが ふえていくよ。</p>'}</section>
       <section class="pbox"><h4>しゃしんを たす</h4>
-        <p class="small">どの週の 画面か えらんでから、しゃしんを えらんでね。<small class="muted">(いちどに ${SHOT_BATCH}まい まで)</small></p>
-        <div class="chips week-chips">${chips}</div>
-        <div class="btn-col" style="margin-top:10px">${striveProg ? patProg() : shotPicker('しゃしんを えらぶ', 'primary', addW)}</div></section>
+        <p class="small">いつの 画面でも だいじょうぶ。しゃしんの 日づけを よみとって、その日の ところに いれるよ。<small class="muted">(いちどに ${SHOT_BATCH}まい まで)</small></p>
+        <div class="btn-col" style="margin-top:6px">${striveProg ? patProg() : shotPicker('しゃしんを えらぶ', 'primary')}</div></section>
       <section class="pbox"><h4>おくった しゃしん</h4>
-        ${hist ? `<ul class="strive-weeks">${hist}</ul><p class="help">週を おすと、おくった しゃしんが みられるよ。</p>` : '<p class="small muted">まだ ないよ。</p>'}</section>
+        ${hist ? `<ul class="strive-weeks">${hist}</ul><p class="help">色の ついた 曜日が、とどいている 画面。週を おすと、しゃしんが みられるよ。</p>` : '<p class="small muted">まだ ないよ。</p>'}</section>
       <div class="actions">${sheetClose()}</div></div>`);
   }
   // その週の、おくった しゃしん(小さく並べる。押すと大きく)
   function pWeekSheetHTML() {
     const w = sheet.week;
-    const items = ((striveData && striveData.items) || []).filter((m) => m.week === w);
+    const items = sortShots(((striveData && striveData.items) || []).filter((m) => m.week === w));
     items.forEach((m) => loadShot(m.id));
-    const cells = items.map((m, i) => `<button class="shot-cell" data-act="pshot-open" data-id="${esc(m.id)}" aria-label="${i + 1}まいめを 大きく みる">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? 'よめません' : 'よみこみ中…'}</span>`}<small>${i + 1}</small></button>`).join('');
+    const cells = items.map((m) => `<button class="shot-cell" data-act="pshot-open" data-id="${esc(m.id)}" aria-label="${esc(shotLabel(m, true))} の しゃしんを 大きく みる">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? 'よめません' : 'よみこみ中…'}</span>`}<small>${esc(shotLabel(m, true))}</small></button>`).join('');
     const days = upDays(items).map((x) => `${x.d}(${x.n}まい)`).join('・');
     return wrapSheet(`<h3>${weekLabel(w)} の しゃしん <span class="chip">${items.length}まい</span></h3>
-      ${items.length ? `<p class="small" style="margin-bottom:8px">おくった日 ${days}</p><div class="shot-grid">${cells}</div><p class="help">おすと 大きく みられるよ。</p>` : '<p class="muted small">まだ ないよ。</p>'}
+      ${items.length ? `<div style="margin-bottom:6px">${coverChips(coverOf(items, w), w, true)}</div><p class="small" style="margin-bottom:8px">おくった日 ${days}</p><div class="shot-grid">${cells}</div><p class="help">しゃしんの 下は、うつっている 日づけ。おすと 大きく みられるよ。</p>` : '<p class="muted small">まだ ないよ。</p>'}
       <div class="actions two"><button class="btn outline" data-act="pstrive">‹ もどる</button>${sheetClose()}</div>`);
   }
   function pShotSheetHTML() {
@@ -882,7 +998,7 @@
     loadShot(m.id);
     const who = m.by === 'patient' ? '' : `${esc(((striveData && striveData.strive) || {}).from || '家族')}さんが たした しゃしん ・ `;
     return wrapSheet(`<div class="shot-big">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="StrivePD の しゃしん">` : `<p class="muted center">${shot.failed[m.id] ? 'しゃしんを よめませんでした' : 'よみこんでいます…'}</p>`}</div>
-      <p class="small">${who}${esc(fmtStamp(m.created_at, true))} に おくったよ</p>
+      <p class="small"><b>${esc(shotLabel(m, true))}</b> の 画面 ・ ${who}${esc(fmtStamp(m.created_at, true))} に おくったよ</p>
       <div class="actions two"><button class="btn outline" data-act="pweek" data-week="${esc(m.week)}">‹ もどる</button>${m.by === 'patient' ? '<button class="btn danger" data-act="pshot-del">この しゃしんを けす</button>' : sheetClose()}</div>`);
   }
 
@@ -1021,11 +1137,12 @@
     const t = thanksPick(thanksNow(s), st.week);
     return `<section class="card strive-ask">
       <h2>📷 StrivePD のスクショの日 <span class="link">${jpShort(st.week)}(月)〜${jpShort(st.to)}(日)</span></h2>
-      <p class="small">本人に「アップして」と声をかけてください。本人の画面(くまの部屋)にも同じ案内が出ています。StrivePD の「週」の画面1枚と、「日」の画面(月〜日)7枚です(一度に${SHOT_BATCH}枚まで選べます)。${st.sunday ? '日曜の分は、夜に撮ると1日分そろいます。' : ''}</p>
+      <p class="small">本人に「アップして」と声をかけてください。本人の画面(くまの部屋)にも同じ案内が出ています。StrivePD の「日」の画面(月〜日)7枚です(一度に${SHOT_BATCH}枚まで選べます)。日曜の分は途中まででも大丈夫です。同じ日の画面があとから届いたら、モニタリング時間の長い方(その日のデータが多い方)を使います。</p>
       ${st.screen_no ? `<p class="small">本人の案内には、アップ画面 <b>#${st.screen_no}</b>(${st.screen_how === 'day' ? 'カレンダーで指定' : '今週のランダム'})が出ています。</p>` : ''}
       ${(st.screen_before && st.screen_before.message) || st.ask_msg ? `<p class="small">本人の案内のことば:「${esc((st.screen_before && st.screen_before.message) || st.ask_msg)}」</p>` : ''}
-      <p class="strive-count">届いた枚数 <b>${st.count || 0}</b> / ${st.full}枚</p>
-      <p class="help">本人が${st.full}枚送るか「これでおしまい」を押すと、この案内は両方の画面から消え、${t ? `お礼のスタンプ「${esc(t.stamp.label)}」が本人に届きます` : 'お礼のスタンプは「設定」タブで選べます(いまは「なし」)'}。届いた画像は「一覧」タブで見られます。</p>
+      <p class="strive-count">そろった画面 <b>${(st.cover && st.cover.slots) || 0}</b> / ${st.full}(届いた画像 ${st.count || 0}枚)</p>
+      <div class="strive-cover">${coverChips(st.cover, st.week, false)}</div>
+      <p class="help">月〜日の${st.full}日分がそろうか、本人が「これでおしまい」を押すと、この案内は両方の画面から消え、${t ? `お礼のスタンプ「${esc(t.stamp.label)}」が本人に届きます` : 'お礼のスタンプは「設定」タブで選べます(いまは「なし」)'}。届いた画像は「一覧」タブで見られます。</p>
       ${progOf('patient') ? supProg('patient') : supAddBtn('本人の画面を、この iPhone から足す', 'patient', st.week)}
     </section>`;
   }
@@ -1234,7 +1351,6 @@
         <p class="small" style="margin-bottom:8px">PC のブラウザで開き、印刷 →「PDF に保存」。期間はレポート画面でも変えられます。</p>
         <a class="btn primary" href="report.html?from=${from}&to=${listData.to}" target="_blank" rel="noopener">レポートを開く(${jpShort(from)}〜${jpShort(listData.to)})</a></section>
       ${striveCardHTML()}
-      ${refCardHTML()}
       ${exportCardHTML(s)}`;
   }
 
@@ -1253,9 +1369,10 @@
     const rows = weeks.map((w) => {
       const n = by[w].length;
       const cur = w === st.week;
-      const mark = n >= st.full ? '<span class="chip ok">そろった ✓</span>' : cur && st.done ? '<span class="chip ok">送り終わり ✓</span>' : cur ? '<span class="chip">まだ</span>' : '';
+      const cv = coverOf(by[w], w);
+      const mark = cv.slots >= st.full ? '<span class="chip ok">そろった ✓</span>' : cur && st.done ? '<span class="chip ok">送り終わり ✓</span>' : cur ? '<span class="chip">まだ</span>' : '';
       const days = upDays(by[w]).map((x) => `${x.d} ${x.n}枚`).join('・');
-      return `<li><button class="strive-week" data-act="strive-week" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b>${cur ? ' <small class="muted">今回の分</small>' : ''}${days ? `<br><small class="muted">送った日 ${days}</small>` : ''}</span><span>${n}枚</span>${stamps[w] ? reactionVisual(stamps[w], 'mini') : ''}${mark}<span class="muted" aria-hidden="true">›</span></button></li>`;
+      return `<li><button class="strive-week" data-act="strive-week" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b>${cur ? ' <small class="muted">今回の分</small>' : ''}<br>${coverChips(cv, w, false)}${days ? `<br><small class="muted">送った日 ${days}</small>` : ''}</span><span>${n}枚</span>${stamps[w] ? reactionVisual(stamps[w], 'mini') : ''}${mark}<span class="muted" aria-hidden="true">›</span></button></li>`;
     }).join('');
     let ask = '';
     if (st.on && !st.done) {
@@ -1263,28 +1380,33 @@
         : `<button class="btn outline" data-act="strive-ask">きょう本人の画面に案内を出す</button>
           <p class="help">日曜日に送れなかった時に。${weekLabel(st.week)}の分の案内を、きょうだけ本人の画面と記録の画面に出します。</p>`;
     }
-    // 今回の分に、記録する人の iPhone から足す(送り終わったあとでも。足した分ではお礼は送らない)
-    const add = progOf('patient') ? supProg('patient') : supAddBtn(`今回の分(${weekLabel(st.week)})に、本人の画面を足す`, 'patient', st.week);
+    const missing = items.filter(needsRead).length;
+    const add = progOf('patient') ? supProg('patient') : supAddBtn('本人の画面を、この iPhone から足す', 'patient', '');
     return `<section class="card"><h2>StrivePD のスクショ <span class="link">${st.on ? '毎週日曜日に案内' : '案内は止めています'}</span></h2>
       ${rows ? `<ul class="strive-weeks">${rows}</ul>` : ''}
       ${ask}
-      <div class="btn-col" style="margin:6px 0 4px">${add}</div>
-      <p class="help">週(月〜日)を押すと、その週の画像が見られ、${st.back || 8}週間前までの週なら、その週に足せます。絵は本人に届けたお礼のスタンプです。本人も、くまの部屋の「StrivePD の しゃしん」から、送った日・送った画像・もらったスタンプを見られ、${PAT_BACK}週間前までの週に足せます(本人が消せるのは、自分で送った画像だけ)。分析用に保存するのは、下の「分析用にデータを保存」から。スクショは家族のスプレッドシートに入るので、保存したあとは古い週を消すと軽くなります。</p></section>`;
+      <div class="btn-col" style="margin:6px 0 4px">${add}${missing ? `<button class="btn outline" data-act="read-dates" data-kind="patient">まだ読んでいない画像 ${missing}枚の日付とモニタリング時間を読み取る</button>` : ''}</div>
+      <p class="help">画像は、写っている日付(StrivePD の「日」の画面の日付、「週」の画面の期間)を読み取って、その日を含む週(月〜日)に入ります。いつの画面でも足せて、同じ日の画像が 2 枚以上あると、モニタリング時間の長い方(その日のデータが多い方)を「採用」にして分析に使い、ほかは「控え」として残します。月〜日の印は、届いている「日」の画面です(「週」の画面は要りません。送られても残すだけで数えません)。週を押すと画像が見られ、日付を直せます。絵は本人に届けたお礼のスタンプです。本人も、くまの部屋の「StrivePD の しゃしん」から、届いている画面・送った日・もらったスタンプを見られます(本人が消せるのは、自分で送った画像だけ)。分析用に保存するのは、下の「分析用にデータを保存」から。</p></section>`;
   }
   // その週の画像(小さく並べる。押すと大きく)
   function striveWeekSheetHTML() {
     const w = sheet.week;
-    const items = ((striveData && striveData.items) || []).filter((m) => m.week === w);
-    const st = (striveData && striveData.strive) || {};
+    const items = sortShots(((striveData && striveData.items) || []).filter((m) => m.week === w));
     items.forEach((m) => loadShot(m.id));
-    const cells = items.map((m, i) => `<button class="shot-cell" data-act="shot-open" data-id="${esc(m.id)}" aria-label="${i + 1}枚目を大きく見る">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? '読めません' : '読み込み中…'}</span>`}<small>${i + 1}</small></button>`).join('');
+    const cells = items.map((m) => `<button class="shot-cell ${m.adopt === 0 ? 'spare' : ''}" data-act="shot-open" data-id="${esc(m.id)}" aria-label="${esc(shotLabelSup(m, items))} を大きく見る">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? '読めません' : '読み込み中…'}</span>`}<small>${esc(shotLabelSup(m, items))}</small></button>`).join('');
     const days = upDays(items).map((x) => `${x.d} ${x.n}枚`).join('・');
-    const canAdd = st.week && w <= st.week && w >= addDays(st.week, -7 * ((st.back || 8) - 1));
     return wrapSheet(`<h3>StrivePD ${weekLabel(w)} <span class="chip">${items.length}枚</span></h3>
-      ${items.length ? `<p class="small" style="margin-bottom:8px">送った日 ${days}</p><div class="shot-grid">${cells}</div>` : '<p class="muted small">まだ届いていません。</p>'}
-      ${canAdd ? `<div class="btn-col" style="margin-top:12px">${progOf('patient') ? supProg('patient') : supAddBtn('この週に、本人の画面を足す', 'patient', w)}</div>` : ''}
+      ${items.length ? `<div style="margin-bottom:6px">${coverChips(coverOf(items, w), w, false)}</div><p class="small" style="margin-bottom:8px">送った日 ${days}</p><div class="shot-grid">${cells}</div>` : '<p class="muted small">まだ届いていません。</p>'}
       <div class="actions">${items.length ? '<button class="btn danger" data-act="strive-week-del">この週の画像を全部消す</button>' : ''}<button class="btn ghost" data-act="sheet-close">閉じる</button></div>
-      <p class="help">押すと大きく見られます。消すのは、分析用に保存したあとに。</p>`);
+      <p class="help">画像の下は、写っている日付です。同じ日が 2 枚以上ある時は、モニタリング時間の長い方が「採用」(分析に使う)、ほかは「控え」です。押すと大きく見られ、日付を直せます。消すのは、分析用に保存したあとに。</p>`);
+  }
+  function dateFixHTML(m, kind) {
+    return `<div class="date-fix"><p class="small">写っている日付: <b>${esc(shotLabel(m))}</b>${m.skind ? '' : '(読み取れませんでした)'}${m.skind === 'day' && m.smon !== null && m.smon !== undefined ? `<br>モニタリング時間: ${esc(monText(m.smon))}${m.adopt === 0 ? '(同じ日のもっと長い画像があるので「控え」)' : ''}` : ''}</p>
+      <details><summary>日付を直す</summary>
+        <div class="row" style="gap:8px;margin-top:8px"><select id="fix-kind" style="flex:1"><option value="day" ${m.skind !== 'week' ? 'selected' : ''}>日の画面</option><option value="week" ${m.skind === 'week' ? 'selected' : ''}>週の画面(月〜日)</option><option value="">日付なし</option></select>
+          <input type="date" id="fix-date" value="${esc(m.sdate || '')}" max="${logicalToday()}" style="flex:1"></div>
+        <button class="btn outline" data-act="shot-fix" data-kind="${kind}" style="margin-top:8px;width:100%">この日付にする</button>
+        <p class="help">週の画面は、選んだ日を含む週(月〜日)になります。日付を変えると、その日を含む週に移ります。</p></details></div>`;
   }
   function shotSheetHTML() {
     const m = ((striveData && striveData.items) || []).find((x) => x.id === sheet.id);
@@ -1292,7 +1414,8 @@
     loadShot(m.id);
     const who = m.by === 'patient' ? '本人' : m.by === 'supporter' ? '記録する人' : '';
     return wrapSheet(`<div class="shot-big">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="StrivePD のスクショ">` : `<p class="muted center">${shot.failed[m.id] ? '画像を読めませんでした' : '読み込んでいます…'}</p>`}</div>
-      <p class="small">${weekLabel(m.week)}の分 ・ ${esc(fmtStamp(m.created_at, true))} に${who ? esc(who) + 'が' : ''}送信${m.w && m.h ? ` ・ ${m.w}×${m.h}` : ''}</p>
+      ${dateFixHTML(m, 'patient')}
+      <p class="small">${esc(fmtStamp(m.created_at, true))} に${who ? esc(who) + 'が' : ''}送信${m.w && m.h ? ` ・ ${m.w}×${m.h}` : ''}</p>
       <div class="actions two"><button class="btn outline" data-act="strive-week" data-week="${esc(m.week)}">‹ この週に戻る</button><button class="btn danger" data-act="shot-del">この画像を消す</button></div>`);
   }
 
@@ -1305,77 +1428,130 @@
     refLoading = true;
     try { const d = await call({ action: 'refList' }); if (d.ok) refData = d; } catch (e) { /* 次に開いた時に */ }
     refLoading = false;
-    if (tab === 'list' && !isPatient()) render();
+    if ((tab === 'list' || tab === 'kuma') && !isPatient()) render();
     if (sheet && SHOT_SHEETS.has(sheet.type)) renderOverlay();
   }
   const myName = () => String(settingsNow().supporter_name || '').trim() || cfg.name || '記録する人';
   function refCardHTML() {
     if (!refData) { loadRef(); return ''; }
+    const items = refData.items || [];
     const by = {};
-    (refData.items || []).forEach((m) => { (by[m.week] = by[m.week] || []).push(m); });
+    items.forEach((m) => { (by[m.week] = by[m.week] || []).push(m); });
     const rows = Object.keys(by).sort().reverse().map((w) => {
       const days = upDays(by[w]).map((x) => `${x.d} ${x.n}枚`).join('・');
-      return `<li><button class="strive-week" data-act="ref-week" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b><br><small class="muted">入れた日 ${days}</small></span><span>${by[w].length}枚</span><span class="muted" aria-hidden="true">›</span></button></li>`;
+      return `<li><button class="strive-week" data-act="ref-week" data-week="${w}"><span class="spacer"><b>${weekLabel(w)}</b><br>${coverChips(coverOf(by[w], w), w, false)}<br><small class="muted">入れた日 ${days}</small></span><span>${by[w].length}枚</span><span class="muted" aria-hidden="true">›</span></button></li>`;
     }).join('');
+    const missing = items.filter(needsRead).length;
     return `<section class="card ref-card"><h2>比較用: あなたの StrivePD <span class="tag-ref">本人の分とは別</span></h2>
       <p class="small" style="margin-bottom:8px">症状のないあなた(${esc(myName())})自身の Apple Watch の StrivePD の画面を、本人の分とは別のシートに入れます。本人の画面には出ません。同じ時間帯で本人の分と並べて、誤検出の目安にするためです。</p>
+      <div class="btn-col" style="margin:6px 0 10px">${progOf('ref') ? supProg('ref') : supAddBtn('＋ あなたのスクショを入れる(比較用)', 'ref', '')}${missing ? `<button class="btn outline ref" data-act="read-dates" data-kind="ref">まだ読んでいない画像 ${missing}枚の日付とモニタリング時間を読み取る</button>` : ''}</div>
       ${rows ? `<ul class="strive-weeks">${rows}</ul>` : '<p class="muted small" style="margin-bottom:8px">まだありません。</p>'}
-      <div class="btn-col" style="margin:6px 0 4px">${progOf('ref') ? supProg('ref') : supAddBtn('＋ あなたのスクショを入れる(比較用)', 'ref', '')}</div>
-      <p class="help">入れる前に、毎回「私の画面です」を確かめます。同じ画像ファイルは、本人の分と比較用の両方には入りません。分析用に保存するのは、下の「分析用にデータを保存」の「比較用(あなた)の StrivePD を保存」から。</p></section>`;
+      <p class="help">入れる前に、毎回「私の画面です」を確かめます。画像は写っている日付を読み取って、その日を含む週に入ります(いつの画面でも)。同じ画像ファイルは、本人の分と比較用の両方には入りません。分析用に保存するのは、「一覧」の「分析用にデータを保存」の「比較用(あなた)の StrivePD を保存」から。</p></section>`;
   }
   function refWeekSheetHTML() {
     const w = sheet.week;
-    const items = ((refData && refData.items) || []).filter((m) => m.week === w);
+    const items = sortShots(((refData && refData.items) || []).filter((m) => m.week === w));
     items.forEach((m) => loadShot(m.id, 'ref'));
-    const cells = items.map((m, i) => `<button class="shot-cell" data-act="ref-shot-open" data-id="${esc(m.id)}" aria-label="${i + 1}枚目を大きく見る">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? '読めません' : '読み込み中…'}</span>`}<small>${i + 1}</small></button>`).join('');
+    const cells = items.map((m) => `<button class="shot-cell ${m.adopt === 0 ? 'spare' : ''}" data-act="ref-shot-open" data-id="${esc(m.id)}" aria-label="${esc(shotLabelSup(m, items))} を大きく見る">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="">` : `<span class="muted small">${shot.failed[m.id] ? '読めません' : '読み込み中…'}</span>`}<small>${esc(shotLabelSup(m, items))}</small></button>`).join('');
     const days = upDays(items).map((x) => `${x.d} ${x.n}枚`).join('・');
-    const canAdd = refData && w <= refData.cur && w >= addDays(refData.target, -7 * ((refData.back || 8) - 1));
     return wrapSheet(`<h3><span class="tag-ref">比較用(あなた)</span> ${weekLabel(w)} <span class="chip">${items.length}枚</span></h3>
-      ${items.length ? `<p class="small" style="margin-bottom:8px">入れた日 ${days}</p><div class="shot-grid">${cells}</div>` : '<p class="muted small">まだありません。</p>'}
-      ${canAdd ? `<div class="btn-col" style="margin-top:12px">${progOf('ref') ? supProg('ref') : supAddBtn('この週に、あなたのスクショを入れる', 'ref', w)}</div>` : ''}
-      <div class="actions">${items.length ? '<button class="btn danger" data-act="ref-week-del">この週の画像を全部消す</button>' : ''}${sheetClose('閉じる')}</div>`);
+      ${items.length ? `<div style="margin-bottom:6px">${coverChips(coverOf(items, w), w, false)}</div><p class="small" style="margin-bottom:8px">入れた日 ${days}</p><div class="shot-grid">${cells}</div>` : '<p class="muted small">まだありません。</p>'}
+      <div class="actions">${items.length ? '<button class="btn danger" data-act="ref-week-del">この週の画像を全部消す</button>' : ''}${sheetClose('閉じる')}</div>
+      <p class="help">画像の下は、写っている日付です。同じ日が 2 枚以上ある時は、モニタリング時間の長い方が「採用」、ほかは「控え」です。押すと大きく見られ、日付を直せます。</p>`);
   }
   function refShotSheetHTML() {
     const m = ((refData && refData.items) || []).find((x) => x.id === sheet.id);
     if (!m) { sheet = { type: 'refweek', week: sheet.week }; return refWeekSheetHTML(); }
     loadShot(m.id, 'ref');
     return wrapSheet(`<div class="shot-big">${shot.url[m.id] ? `<img src="${esc(shot.url[m.id])}" alt="比較用の StrivePD のスクショ">` : `<p class="muted center">${shot.failed[m.id] ? '画像を読めませんでした' : '読み込んでいます…'}</p>`}</div>
-      <p class="small"><span class="tag-ref">比較用(あなた)</span> ${weekLabel(m.week)}の分 ・ ${esc(fmtStamp(m.created_at, true))} に${m.owner ? esc(m.owner) + 'さんが' : ''}入れた${m.w && m.h ? ` ・ ${m.w}×${m.h}` : ''}</p>
+      ${dateFixHTML(m, 'ref')}
+      <p class="small"><span class="tag-ref">比較用(あなた)</span> ${esc(fmtStamp(m.created_at, true))} に${m.owner ? esc(m.owner) + 'さんが' : ''}入れた${m.w && m.h ? ` ・ ${m.w}×${m.h}` : ''}</p>
       <div class="actions two"><button class="btn outline" data-act="ref-week" data-week="${esc(m.week)}">‹ この週に戻る</button><button class="btn danger" data-act="ref-shot-del">この画像を消す</button></div>`);
   }
   // 記録する人が StrivePD のスクショを足す前の確かめ: だれの画面か(本人 / 私)に ✓ → 選ぶ → 選んだ画像を見て「保存する」
   function upConfirmSheetHTML() {
     const ref = sheet.kind === 'ref';
-    if (ref && !refData) { loadRef(); return wrapSheet(`<p class="muted center">読み込んでいます…</p><div class="actions">${sheetClose('やめる')}</div>`); }
     const pat = String(settingsNow().patient_name || '').trim();
     const me = myName();
-    const base = ref ? refData.target : ((striveData && striveData.strive && striveData.strive.week) || (cache && cache.strive && cache.strive.week) || '');
-    const cur = ref ? refData.cur : '';
-    let weeks = [];
-    if (base) { if (cur && cur !== base) weeks.push(cur); for (let i = 0; i < 4; i++) weeks.push(addDays(base, -7 * i)); }
-    if (sheet.week && !weeks.includes(sheet.week)) weeks.push(sheet.week);
-    weeks = weeks.sort().reverse();
-    const w = sheet.week || base;
-    const chips = weeks.map((x) => `<button class="chip-btn ${x === w ? 'sel' : ''}" data-act="up-week" data-week="${x}" aria-pressed="${x === w}">${weekLabel(x)}${x === cur && cur !== base ? '<small>今週(途中)</small>' : x === base ? '<small>今回の分</small>' : ''}</button>`).join('');
     const whose = ref ? `私(${me})自身` : `本人${pat ? `(${pat})` : ''}`;
     const dest = ref ? `比較用(あなた: ${me})` : `本人の StrivePD`;
-    const previews = (sheet.urls || []).map((u, i) => `<div class="shot-cell"><img src="${esc(u)}" alt=""><small>${i + 1}</small></div>`).join('');
+    const dates = sheet.dates || [];
+    const label = (d) => (d === undefined ? '日付を読み取り中…' : d ? shotLabel(d) : '日付を読めません');
+    const previews = (sheet.urls || []).map((u, i) => `<div class="shot-cell"><img src="${esc(u)}" alt=""><small class="${dates[i] === null ? 'warn' : ''}">${esc(label(dates[i]))}</small></div>`).join('');
+    const reading = dates.some((d) => d === undefined);
+    const ng = dates.filter((d) => d === null).length;
     const body = !sheet.files ? `
       <label class="confirm-check"><input type="checkbox" data-upok ${sheet.ok ? 'checked' : ''}><span>これは <b>${esc(whose)}</b>の StrivePD の画面です</span></label>
       ${sheet.ok ? shotPicker(ref ? '私のスクショを選ぶ' : '本人のスクショを選ぶ', ref ? 'primary ref' : 'primary', '', 'confirm') : `<button class="btn primary${ref ? ' ref' : ''}" disabled>スクショを選ぶ(上の確かめに ✓ を入れてください)</button>`}
-      <p class="help">一度に${SHOT_BATCH}枚まで選べます。選んだあと、保存する前にもう一度見て確かめます。</p>`
-      : `<p class="small" style="margin:10px 0 8px"><b>${sheet.files.length}枚</b>を、<b>${esc(dest)}</b>の <b>${w ? weekLabel(w) : ''}</b> の分として保存します。</p>
+      <p class="help">一度に${SHOT_BATCH}枚まで選べます。選ぶと、それぞれの画面の日付を読み取って並べます。保存する前に、もう一度見て確かめます。</p>`
+      : `<p class="small" style="margin:10px 0 8px"><b>${sheet.files.length}枚</b>を、<b>${esc(dest)}</b>として保存します。画像の下は、読み取った日付です(その日を含む週に入ります)。</p>
       <div class="shot-grid">${previews}</div>
+      ${reading ? '<p class="help">日付を読み取っています…(はじめは準備に少しかかります)</p>' : ng ? `<p class="help">日付を読めなかった ${ng}枚は、今回の分(${sheet.week ? weekLabel(sheet.week) : '送ってもらう週'})に入れます。あとで画像を開いて日付を直せます。</p>` : ''}
       <div class="actions two"><button class="btn primary${ref ? ' ref' : ''}" data-act="up-go">保存する</button><button class="btn outline" data-act="up-redo">選び直す</button></div>`;
     return wrapSheet(`<div class="upc ${ref ? 'ref' : 'pat'}">
       <p class="upc-band">${ref ? '比較用: あなた自身の StrivePD' : '本人の StrivePD'}</p>
       <h3>${ref ? `${esc(me)}さん自身の画面を入れる` : '本人の画面を足す'}</h3>
       <p class="small">${ref ? `ここに入れるのは、<b>あなた(${esc(me)})の Apple Watch</b> の StrivePD の画面だけです。本人の画面のスクショ(本人の iPhone で撮ったもの・送ってもらったもの)は入れないでください。本人の分とは別のシートに入り、本人の画面には出ません。`
-        : `ここに足すのは、<b>本人の</b> StrivePD の画面だけです。あなた自身の画面は、「一覧」の「比較用: あなたの StrivePD」に入れてください。`}</p>
-      <div class="field" style="margin-top:10px"><span>どの週の画面か(月〜日)</span></div>
-      <div class="chips week-chips">${chips}</div>
+        : `ここに足すのは、<b>本人の</b> StrivePD の画面だけです。あなた自身の画面は、「くま」タブの「比較用: あなたの StrivePD」に入れてください。`}</p>
       ${body}
-      <div class="actions">${'<button class="btn ghost" data-act="up-cancel">やめる</button>'}</div></div>`);
+      <div class="actions"><button class="btn ghost" data-act="up-cancel">やめる</button></div></div>`);
+  }
+  // まだ読んでいない画像: 日付がないか、日の画面でモニタリング時間をまだ読んでいない
+  const needsRead = (m) => !m.skind || (m.skind === 'day' && (m.smon === null || m.smon === undefined));
+  // まだ日付のない画像を、1 枚ずつ読み込んで日付を読み取る(読めた分だけ入れる)
+  let dateReading = false;
+  async function readMissingDates(kind) {
+    const data = kind === 'ref' ? refData : striveData;
+    const list = ((data && data.items) || []).filter(needsRead);
+    if (!list.length || dateReading) return;
+    dateReading = true;
+    let got = 0;
+    try {
+      for (let i = 0; i < list.length; i++) {
+        toast(`日付を読み取っています… ${i + 1} / ${list.length}枚${i === 0 ? '(はじめは準備に少しかかります)' : ''}`);
+        const m = list[i];
+        try {
+          const url = URL.createObjectURL(await shotBlob(m.id, kind));
+          let d = null;
+          try { d = await readShotDate(await decodeImage(url)); } finally { URL.revokeObjectURL(url); }
+          if (!d) continue;
+          const r = await call({ action: 'shotDate', kind, id: m.id, skind: d.skind, sdate: d.sdate, sto: d.sto, smon: d.smon === undefined ? '' : d.smon, auto: 1 });
+          if (r.ok) { Object.assign(m, { sdate: r.sdate, sto: r.sto, skind: r.skind, smon: r.smon, week: r.week }); got++; }
+        } catch (e) { /* 次の画像へ */ }
+      }
+    } finally { dateReading = false; }
+    toast(`${got}枚の日付を読み取りました${list.length - got ? `(${list.length - got}枚は読めませんでした。画像を開くと手で入れられます)` : ''}`, { label: 'OK', onClick: () => {} });
+    render(); renderOverlay();
+    if (kind === 'ref') loadRef(); else loadStrive();
+  }
+  // 大きく見ている画像の日付を、選んだ日付にする(週の画面は、その日を含む週の月曜日から)
+  async function fixShotDate(kind) {
+    const data = kind === 'ref' ? refData : striveData;
+    const m = ((data && data.items) || []).find((x) => x.id === sheet.id);
+    const k = (document.getElementById('fix-kind') || {}).value || '';
+    let d = (document.getElementById('fix-date') || {}).value || '';
+    if (!m) return;
+    if (k && !/^\d{4}-\d{2}-\d{2}$/.test(d)) { toast('日付を選んでください'); return; }
+    if (k === 'week') d = addDays(d, -((dowOf(d) + 6) % 7));
+    const req = { action: 'shotDate', kind, id: m.id, skind: k, sdate: k ? d : '', sto: k === 'week' ? addDays(d, 6) : k ? d : '' };
+    let r;
+    try { r = await call(req); } catch (e) { toast('通信できませんでした'); return; }
+    if (!r.ok) { toast(r.message || '直せませんでした'); return; }
+    Object.assign(m, { sdate: r.sdate, sto: r.sto, skind: r.skind, week: r.week });
+    sheet.week = r.week;
+    toast(k ? `${shotLabel(m)} にしました${r.week !== m.week ? '' : ''}` : '日付なしにしました');
+    renderOverlay(); render();
+  }
+  // 確かめのシートで選んだ画像の日付を、1 枚ずつ読んで並べる
+  async function readConfirmDates(sh) {
+    for (let i = 0; i < sh.files.length; i++) {
+      if (sheet !== sh || !sh.urls[i]) return;
+      let d = null;
+      try { d = await readShotDate(await decodeImage(sh.urls[i])); } catch (e) { d = null; }
+      if (sheet !== sh) return;
+      sh.dates[i] = d || null;
+      renderOverlay();
+    }
   }
   function upUrlsFree() { ((sheet && sheet.urls) || []).forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* 無視 */ } }); }
 
@@ -1413,12 +1589,12 @@
     for (let i = 0; i < items.length; i++) {
       toast(`${ref ? '比較用の' : ''}StrivePD のスクショを読み込んでいます… ${i + 1} / ${items.length}枚`);
       const m = items[i];
-      try { out.push(Object.assign({ week: m.week, week_end: addDays(m.week, 6), no: i + 1, created_at: m.created_at, by: m.by }, ref ? { owner: m.owner } : {}, { name: m.name, w: m.w, h: m.h, data: await blobToDataUrl(await shotBlob(m.id, kind)) })); }
+      try { out.push(Object.assign({ week: m.week, week_end: addDays(m.week, 6), no: i + 1, created_at: m.created_at, by: m.by }, ref ? { owner: m.owner } : {}, { sdate: m.sdate || '', sto: m.sto || '', skind: m.skind || '', smon: m.smon === undefined ? null : m.smon, adopt: m.adopt === undefined ? 1 : m.adopt, name: m.name, w: m.w, h: m.h, data: await blobToDataUrl(await shotBlob(m.id, kind)) })); }
       catch (e) { toast('読み込めない画像がありました。通信を確かめて、もう一度お試しください'); return; }
     }
     const head = ref
-      ? { format: 'kuma-strive-ref-1', who: 'supporter', note: '比較用: 記録する人(症状のない人)自身の StrivePD のスクショ。本人のデータではない。本人の分(kuma-strive)とは混ぜないこと。week = その週の月曜日(月〜日)。data は JPEG の data URL' }
-      : { format: 'kuma-strive-1', who: 'patient', note: '本人の StrivePD の「週」と「日」の画面のスクショ。week = その週の月曜日(月〜日)。data は JPEG の data URL' };
+      ? { format: 'kuma-strive-ref-1', who: 'supporter', note: '比較用: 記録する人(症状のない人)自身の StrivePD のスクショ。本人のデータではない。本人の分(kuma-strive)とは混ぜないこと。week = 写っている日を含む週の月曜日(月〜日)。sdate/skind/smon/adopt は本人の分と同じ。data は JPEG の data URL' }
+      : { format: 'kuma-strive-1', who: 'patient', note: '本人の StrivePD の画面のスクショ。week = 写っている日を含む週の月曜日(月〜日)。sdate〜sto = 写っている日付(skind: day/week/range、空 = 読めなかった)。smon = 日の画面のモニタリング時間(分、-1 = 読めなかった)。同じ日が 2 枚以上ある時は adopt = 1 の方を使う。data は JPEG の data URL' };
     downloadText(`${ref ? 'kuma-strive-ref' : 'kuma-strive'}_${r.from}_${r.to}.json`, JSON.stringify(Object.assign(head, { exported_at: new Date().toISOString(), from: r.from, to: r.to, items: out })), 'application/json');
     toast(`${out.length}枚を保存しました`);
   }
@@ -1606,6 +1782,7 @@
         <div class="react-grid">${reactions.map((r) => `<button class="btn" data-act="react" data-type="${esc(r.id)}">${reactionVisual(r)}<small>${esc(r.label)}</small></button>`).join('')}</div>
         <label class="field" style="margin-top:14px"><span>ひとこと(任意)</span><input type="text" id="react-msg" maxlength="200" placeholder="例: きょうもおつかれさま"></label>
         <p class="help">ボタンを押すと、ひとことと一緒に送ります。</p>${sentList}`) +
+      refCardHTML() +
       card('場面ごとのくま', `<p class="small muted" style="margin-bottom:8px">タップして、その場面に出す画像を選びます。</p><div class="img-grid">${slotCells}</div>`) +
       card('ひとことの種類', `<p class="small muted" style="margin-bottom:8px">タップして、ことばや絵を変えられます。</p><div class="img-grid">${reactCells}</div>`) +
       card(`登録した画像 <span class="link">${imgs.length}枚</span>`, `${imgCells ? `<div class="img-grid" style="margin-bottom:12px">${imgCells}</div>` : '<p class="muted small" style="margin-bottom:10px">まだありません。</p>'}
@@ -1666,7 +1843,7 @@
     const pk = week ? thanksPick(t, week) : null;
     const cur = pk ? list.find((r) => r.id === pk.stamp.type) || { id: pk.stamp.type, label: pk.stamp.label, image: pk.stamp.image } : null;
     return `<section class="card"><h2>StrivePD のスクショ</h2>
-      <p class="small" style="margin-bottom:8px">毎週日曜日に、本人の画面(くまの部屋)とこの記録の画面に「StrivePD の『週』と『日』の画面のスクショを送ってね」という案内を出します。本人は一度に${SHOT_BATCH}枚まで選べます。本人が送り終わると(8枚そろうか「これでおしまい」を押すと)案内は消え、下で選んだお礼のスタンプが本人に届きます。届いた画像は「一覧」タブで見られて、分析用に保存できます。</p>
+      <p class="small" style="margin-bottom:8px">毎週日曜日に、本人の画面(くまの部屋)とこの記録の画面に「StrivePD の『日』の画面(月〜日)のスクショを送ってね」という案内を出します。本人は一度に${SHOT_BATCH}枚まで選べます。本人が送り終わると(月〜日の7日分がそろうか「これでおしまい」を押すと)案内は消え、下で選んだお礼のスタンプが本人に届きます。届いた画像は「一覧」タブで見られて、分析用に保存できます。</p>
       <label class="field"><span>日曜日の案内</span>
         <select data-setting="strive_on"><option value="1" ${on ? 'selected' : ''}>出す</option><option value="0" ${on ? '' : 'selected'}>出さない</option></select></label>
       <label class="field"><span>お願いのことば(任意)</span>
@@ -1680,7 +1857,7 @@
         <textarea id="strive-thanks-msg" rows="3" maxlength="1500" placeholder="例: ありがとう！たすかるよ" ${t ? '' : 'disabled'}>${esc(t ? t.message || '' : '')}</textarea>
         <div class="help">1行に1つずつ書くと、週ごとに順番に添えます(12行まで)。</div></label>
       ${cur ? `<div class="thanks-preview"><span class="muted small">今回(${weekLabel(week)})送り終えた時に、本人の画面では:</span><div class="bubble reaction"><span class="from">${esc(from)}さんから</span>${reactionVisual(cur, 'in-bubble')} ${esc(cur.label)}${pk.message ? '<br>' + esc(pk.message) : ''}</div></div>` : ''}
-      <p class="help">スタンプの絵とことばは「くま」タブの「ひとことの種類」で変えられます。お礼は、ふだんのひとことと同じように本人のふきだしに出て、本人の「もらった スタンプ」にも週ごとに並びます(本人が送り終えた時と、本人が前の週に足して8枚そろった時。こちらの iPhone から足した時は送りません)。</p></section>`;
+      <p class="help">スタンプの絵とことばは「くま」タブの「ひとことの種類」で変えられます。お礼は、ふだんのひとことと同じように本人のふきだしに出て、本人の「もらった スタンプ」にも週ごとに並びます(本人が送り終えた時と、本人が前の週に足して7日分そろった時。こちらの iPhone から足した時は送りません)。</p></section>`;
   }
 
   // StrivePD のアップ画面の一覧(組み合わせ #1〜#20)と、カレンダー
@@ -2260,20 +2437,25 @@
 
   /* ---- StrivePD のスクショを送る ----
    * 文字やグラフが読めるように、幅 760px までに縮めた JPEG にする(1枚 約 100〜250KB)。大きすぎたら画質と幅を下げる */
-  async function shrinkShot(file) {
+  function shrinkShotImg(img) {
+    const w = img.naturalWidth || 760, h = img.naturalHeight || 1600;
+    for (const [mw, mh, q] of [[760, 1700, 0.8], [760, 1700, 0.66], [640, 1400, 0.66], [540, 1200, 0.6]]) {
+      const sc = Math.min(1, mw / w, mh / h);
+      const cw = Math.max(1, Math.round(w * sc)), ch = Math.max(1, Math.round(h * sc));
+      const c = document.createElement('canvas'); c.width = cw; c.height = ch;
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
+      const data = c.toDataURL('image/jpeg', q);
+      if (data.startsWith('data:image/jpeg') && data.length <= 390000) return { data, w: cw, h: ch };
+    }
+    throw new Error('big');
+  }
+  // 1 枚を読み込んで、日付を読み(wantDate の時)、送る大きさに縮める
+  async function prepShot(file, wantDate) {
     const url = URL.createObjectURL(file);
     try {
       const img = await decodeImage(url);
-      const w = img.naturalWidth || 760, h = img.naturalHeight || 1600;
-      for (const [mw, mh, q] of [[760, 1700, 0.8], [760, 1700, 0.66], [640, 1400, 0.66], [540, 1200, 0.6]]) {
-        const sc = Math.min(1, mw / w, mh / h);
-        const cw = Math.max(1, Math.round(w * sc)), ch = Math.max(1, Math.round(h * sc));
-        const c = document.createElement('canvas'); c.width = cw; c.height = ch;
-        const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
-        const data = c.toDataURL('image/jpeg', q);
-        if (data.startsWith('data:image/jpeg') && data.length <= 390000) return { data, w: cw, h: ch };
-      }
-      throw new Error('big');
+      const date = wantDate ? await readShotDate(img) : undefined;
+      return Object.assign(shrinkShotImg(img), { date });
     } finally { URL.revokeObjectURL(url); }
   }
   let striveProg = null; // 送っている途中 { i: 何枚目, n: 全部で }
@@ -2290,7 +2472,8 @@
     } catch (e) { return ''; }
   }
   // kind = 'patient'(本人の分)か 'ref'(比較用のあなた)。記録する人が送る時は、確かめのシートを通ってから(confirm を付けて送る)
-  async function uploadShots(files, week, kind) {
+  // dates = 確かめのシートで読んだ日付(undefined の分は、ここで読む)
+  async function uploadShots(files, week, kind, dates) {
     kind = kind === 'ref' ? 'ref' : 'patient';
     if (!files.length) return;
     if (uploading) { toast(isPatient() ? 'いま おくっているところ。おわるまで まってね' : 'いま画像を送っています。終わるまでお待ちください'); return; }
@@ -2299,15 +2482,18 @@
       return;
     }
     uploading = true; striveProg = { i: 0, n: files.length, kind };
-    let done = 0, dup = 0, stop = '', thanks = null;
+    let done = 0, dup = 0, noDate = 0, stop = '', thanks = null;
     const fails = [];
     try {
       for (let i = 0; i < files.length && !stop; i++) {
         striveProg.i = i + 1; render();
         let img;
-        try { img = await shrinkShot(files[i]); } catch (e) { fails.push(e.message === 'big' ? '大きすぎる画像' : '読めない画像'); continue; }
-        const req = { action: kind === 'ref' ? 'refUpload' : 'striveUpload', week: week || '', hash: await fileHash(files[i]),
-          name: String(files[i].name || '').replace(/\.[^.]+$/, '').slice(0, 40), data: img.data, w: img.w, h: img.h };
+        const pre = dates ? dates[i] : undefined;
+        try { img = await prepShot(files[i], pre === undefined); } catch (e) { fails.push(e.message === 'big' ? '大きすぎる画像' : '読めない画像'); continue; }
+        const dt = pre === undefined ? img.date : pre;
+        if (!dt) noDate++;
+        const req = Object.assign({ action: kind === 'ref' ? 'refUpload' : 'striveUpload', week: week || '', hash: await fileHash(files[i]),
+          name: String(files[i].name || '').replace(/\.[^.]+$/, '').slice(0, 40), data: img.data, w: img.w, h: img.h }, dt ? { skind: dt.skind, sdate: dt.sdate, sto: dt.sto, smon: dt.smon === undefined ? '' : dt.smon } : {});
         if (kind === 'ref') { req.confirm = 'self'; req.owner = myName(); } else if (!isPatient()) req.confirm = 'patient';
         let r;
         try { r = await call(req); }
@@ -2342,7 +2528,8 @@
     } else {
       const where = kind === 'ref' ? '比較用(あなた)に' : '本人の StrivePD に';
       const why = stop === 'net' ? '通信できませんでした' : fails.filter((m, i) => fails.indexOf(m) === i).join(' / ');
-      if (done && !fails.length && !rest && !dup) toast(`${where} ${done}枚を入れました`);
+      const nd = noDate ? `(${noDate}枚は日付を読めなかったので今回の分に入れました。画像を開くと直せます)` : '';
+      if (done && !fails.length && !rest && !dup) toast(`${where} ${done}枚を入れました${nd}`, nd ? { label: 'OK', onClick: () => {} } : undefined);
       else if (done || dup) toast(`${where} ${done}枚を入れました。${dupText}${fails.length + rest ? `${fails.length + rest}枚は入れられませんでした(${why})` : ''}`, { label: 'OK', onClick: () => {} });
       else toast(stop === 'net' ? '通信できませんでした。もう一度お試しください' : fails[0] || '入れられませんでした', { label: 'OK', onClick: () => {} });
     }
@@ -2351,7 +2538,7 @@
     refresh(true);
     if (done && striveData) loadStrive(); // スタンプの控えと、ほかの端末から足した分も読み直す
   }
-  // 「これでおしまい」(8 枚そろわなくても送り終わりにする)
+  // 「これでおしまい」(7 日分そろわなくても送り終わりにする)
   function striveDone() {
     enqueue({ action: 'striveDone' }, (c) => { if (c.strive) c.strive = Object.assign({}, c.strive, { done: true, show: false }); });
     if (isPatient()) { patMsg = 'とどけてくれて、ありがとう！'; clearTimeout(patTimer); patTimer = setTimeout(() => { patMsg = null; render(); }, 8000); render(); }
@@ -2595,7 +2782,7 @@
         break;
       case 'refresh': sheet = null; renderOverlay(); refresh(); toast('更新しています…'); break;
       case 'logout': if (confirm('ログアウトしますか？(送信済みの記録は消えません)')) logout(); break;
-      case 'tab': tab = el.dataset.tab; if (tab === 'list') { listData = null; listPage = 0; listFailed = false; loadStrive(); loadRef(); } render(); break;
+      case 'tab': tab = el.dataset.tab; if (tab === 'list') { listData = null; listPage = 0; listFailed = false; loadStrive(); loadRef(); } if (tab === 'kuma') loadRef(); render(); break;
       case 'list-page': listPage = Math.max(0, listPage + parseInt(el.dataset.d, 10)); render(); break;
       case 'list-retry': listFailed = false; listData = null; render(); break;
       case 'export': if (el.dataset.fmt === 'strive' || el.dataset.fmt === 'ref') exportStrive(el.dataset.fmt === 'ref' ? 'ref' : 'patient'); else exportData(el.dataset.fmt); break;
@@ -2646,6 +2833,9 @@
         toast(!types.length ? 'お礼のスタンプは送らないようにしました' : types.length === 1 ? 'お礼のスタンプを選びました' : `お礼のスタンプ${types.length}つを、週ごとに順番に届けます`);
         break;
       }
+      // 記録する人: 日付のない画像の日付を読み取る / 1 枚の日付を直す
+      case 'read-dates': readMissingDates(el.dataset.kind === 'ref' ? 'ref' : 'patient'); break;
+      case 'shot-fix': fixShotDate(el.dataset.kind === 'ref' ? 'ref' : 'patient'); break;
       // 記録する人: StrivePD のアップ画面(組み合わせ)
       case 'scr-edit': sheet = { type: 'scr', id: el.dataset.id || '', draft: null, pick: '' }; renderOverlay(); break;
       case 'scr-pick': scrSync(); sheet.pick = el.dataset.part || ''; renderOverlay(); break;
@@ -2739,7 +2929,7 @@
         const base = sh.kind === 'ref' ? refData && refData.target : (striveData && striveData.strive && striveData.strive.week) || (cache && cache.strive && cache.strive.week) || '';
         const week = sh.week || base || '';
         upUrlsFree(); sheet = null; renderOverlay();
-        uploadShots(sh.files, week, sh.kind);
+        uploadShots(sh.files, week, sh.kind, sh.dates);
         break;
       }
       // 記録する人: 比較用(あなた自身)の StrivePD
@@ -2767,7 +2957,6 @@
       // 本人: これまでの しゃしん・スタンプ帳・あとから足す
       case 'pstrive': sheet = { type: 'pstrive' }; renderOverlay(); loadStrive(); break;
       case 'pstamp': pStampSel = pStampSel === el.dataset.week ? '' : el.dataset.week; renderOverlay(); break;
-      case 'padd-week': pAddWeek = el.dataset.week; renderOverlay(); break;
       case 'pweek': sheet = { type: 'pweek', week: el.dataset.week }; renderOverlay(); break;
       case 'pshot-open': sheet = { type: 'pshot', id: el.dataset.id, week: sheet && sheet.week }; renderOverlay(); break;
       case 'pshot-del': {
@@ -2833,7 +3022,8 @@
     if (target === 'confirm') { // 確かめのシートで選んだ画像は、保存する前にいったん並べて見せる
       if (!sheet || sheet.type !== 'upconfirm' || !sheet.ok || !files.length) return;
       if (files.length > SHOT_BATCH) { toast(`一度に選べるのは ${SHOT_BATCH}枚までです(${files.length}枚選ばれました)。選び直してください`, { label: 'OK', onClick: () => {} }); return; }
-      upUrlsFree(); sheet.files = files; sheet.urls = files.map((f) => URL.createObjectURL(f)); renderOverlay();
+      upUrlsFree(); sheet.files = files; sheet.urls = files.map((f) => URL.createObjectURL(f)); sheet.dates = files.map(() => undefined); renderOverlay();
+      readConfirmDates(sheet);
     } else if (target === 'strive') uploadShots(files, t.dataset.week || '', 'patient');
     else uploadImages(files, target);
   }

@@ -541,6 +541,17 @@ ul.scr-list { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap
 .scal-sets .cell { min-height: 64px; padding: 6px 2px; background: var(--card); }
 .scal-legend b.fix { color: var(--brand); }
 .scal-legend b.rnd { color: var(--muted); }
+/* StrivePD: 月〜日と週の、届いている画面の印。画像の下の日付。日付を直す欄 */
+.cover { display: inline-flex; flex-wrap: wrap; gap: 3px; align-items: center; margin: 3px 0 1px; }
+.cover i { font-style: normal; min-width: 22px; height: 22px; line-height: 20px; text-align: center; border-radius: 6px; font-size: 0.72rem; font-weight: 700; color: var(--muted); border: 1px solid var(--line); background: var(--card); }
+.cover i.on { background: var(--green-soft); border-color: #9CCFAE; color: #2E6E42; }
+.cover i.wk { padding: 0 5px; margin-left: 3px; }
+.cover small { font-size: 0.72rem; color: var(--ink-2); margin-left: 4px; }
+.strive-cover { margin: -4px 0 10px; }
+.shot-cell small.warn { color: var(--red); font-weight: 700; }
+.shot-cell small { font-variant-numeric: tabular-nums; line-height: 1.25; text-align: center; }
+.date-fix { background: var(--bg); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; }
+.date-fix summary { cursor: pointer; color: var(--brand); font-weight: 600; font-size: 0.9rem; margin-top: 4px; }
 .upc .btn { width: 100%; }
 /* 起きた時刻・布団に入った時刻を入れていない日の代わり(iPhone の睡眠の時刻) */
 table.grid .auto { color: var(--muted); font-style: italic; }
