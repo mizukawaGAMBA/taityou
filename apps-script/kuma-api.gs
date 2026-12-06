@@ -273,7 +273,7 @@ function toCell(v) {
  * 日付は「論理日」(午前4時区切り)の "YYYY-MM-DD" 文字列。時刻は "HH:MM"。
  * ===================================================================== */
 var Core = (function () {
-  var VERSION = 18;
+  var VERSION = 19;
   var IMAGE_PARTS = 10;       // 1 枚の画像を最大 10 個のセルに分けて入れる
   var IMAGE_CHUNK = 40000;    // 1 セルに入れる文字数(セルの上限は 50,000 文字)
   var IMAGE_META_COLS = 7;    // 画像の表の、データ以外の列の数
@@ -283,6 +283,11 @@ var Core = (function () {
   var STRIVE_META_COLS = 9;
   var striveCols = ['id', 'week', 'name', 'mime', 'w', 'h', 'by', 'created_at', 'deleted'];
   for (var sc = 0; sc < IMAGE_PARTS; sc++) striveCols.push('d' + sc);
+  // 比較用: 記録する人(症状のない人)自身の StrivePD のスクショ。本人の分(strive)とは別のシートに入れ、本人の端末からは読めない。
+  // owner = 送る前に「私のスクショです」と確かめた人の名前
+  var REF_META_COLS = 10;
+  var refCols = ['id', 'week', 'name', 'mime', 'w', 'h', 'by', 'owner', 'created_at', 'deleted'];
+  for (var rc = 0; rc < IMAGE_PARTS; rc++) refCols.push('d' + rc);
 
   var TABLES = {
     devices:      ['id', 'token_hash', 'role', 'name', 'created_at', 'last_seen'],
@@ -311,7 +316,12 @@ var Core = (function () {
     settings:     ['key', 'value'],
     image:        imageCols,
     // StrivePD の「週」と「日」の画面のスクショ(本人が毎週アップする。分析用)。画像のデータは右の列に分けて入れる
-    strive:       striveCols
+    strive:       striveCols,
+    // 比較用: 記録する人自身の StrivePD のスクショ(本人の分とは混ぜない)
+    strive_ref:   refCols,
+    // StrivePD のスクショの元のファイルの指紋(SHA-256)。kind = patient(本人の分)か ref(比較用)。
+    // 同じ画像が、本人の分と比較用の両方に入らないように確かめる(同じ所に 2 回入るのも止める)
+    shot_hash:    ['hash', 'kind', 'id', 'created_at']
   };
 
   var DEFAULT_SETTINGS = {
@@ -337,13 +347,22 @@ var Core = (function () {
     image_config: '',                      // サイトで選んだ画像とリアクションの種類(JSON)
     weather_place: '',                     // 天気と気圧を調べる場所 "緯度,経度"(小数 2 桁 = 約 1km の粗さ)。空なら調べない
     strive_on: '0',                        // StrivePD のスクショの案内(1 = 毎週日曜日に、本人と記録する人の画面に出す)
-    strive_thanks: '',                     // 本人が送り終えた時に届くお礼のスタンプ(JSON { type, label, image, message })。空なら送らない
+    strive_thanks: '',                     // 本人が送り終えた時に届くお礼のスタンプ(JSON { list: [{ type, label, image }], message })。
+                                           // 何種類か選ぶと週ごとに順番に届く。message は 1 行に 1 つ(週ごとに順番に)。空なら送らない
     strive_ask: '',                        // 記録する人が「きょう本人の画面に案内を出す」を押した日(日曜日のほかに、その日も出す)
-    strive_done_week: ''                   // 送り終わった、いちばん新しい週(月曜日の日付)
+    strive_ask_msg: '',                    // 案内の日に本人の画面に出す、記録する人からのお願いのことば(1 行に 1 つ。週ごとに順番に)
+    strive_done_week: '',                  // 送り終わった、いちばん新しい週(月曜日の日付)
+    strive_stamps: '',                     // 本人に届けたお礼のスタンプの控え(JSON { 週の月曜日: { type, label, image, message, from, at } })。本人のスタンプ帳に出す
+    // StrivePD のアップ画面: アップ前・アップ後に本人に出す画像(1 画面に 4 つまで)とことばの組み合わせ(20 種類まで)。
+    // JSON [{ id, before: { images: [...], message }, after: { images: [...], message } }]。saveScreens でだけ変わる
+    strive_screens: '',
+    strive_screen_days: '',                // カレンダーで指定した日(JSON { 'YYYY-MM-DD': 組み合わせの id })。指定のない日は、送ってもらう週ごとのランダム
+    strive_done_screen: ''                 // 送り終わった週と、その時に出ていた組み合わせ(JSON { week, id })。アップ後の画面をその組み合わせに固定する
   };
   // saveSettings では変えられない設定(それぞれ専用の操作でだけ変わる)
   var PROTECTED_SETTINGS = { health_consent: 1, health_consent_at: 1, health_consent_by: 1, health_last_at: 1, health_last: 1,
-    health_try_at: 1, health_try: 1, image_config: 1, strive_done_week: 1 };
+    health_try_at: 1, health_try: 1, image_config: 1, strive_done_week: 1, strive_stamps: 1,
+    strive_screens: 1, strive_screen_days: 1, strive_done_screen: 1 };
   // 本人の端末に渡す設定(記録の中身や、先生へのメモは渡さない)。本人の名前は、本人の端末のログイン画面のボタンに使う
   var PATIENT_SETTINGS = ['patient_name', 'supporter_name','health_shortcut_url', 'health_shortcut_name', 'health_consent', 'health_consent_at', 'health_last_at', 'image_config'];
 
@@ -554,6 +573,49 @@ var Core = (function () {
   var STRIVE_FULL = 8;        // 1 週間分 = 「週」の画面 1 枚 + 「日」の画面 7 枚。そろったら送り終わり
   var STRIVE_WEEK_MAX = 48;   // 1 週間に入れられる枚数(本人が一度に送れる 24 枚 + 足した分や選びまちがいの分)
   var STRIVE_MAX = 600;       // 全部で入れられる枚数(古い週は記録する人が消せる)
+  var STRIVE_BACK = 8;        // あとから足せるのは、送ってもらう週を入れて 8 週間前まで
+  var STRIVE_STAMP_KEEP = 200; // スタンプの控えを残す週の数
+  var REF_WEEK_MAX = 48, REF_MAX = 400; // 比較用の枚数の上限(1 週間 / 全部)
+  function normRef(r) {
+    return { id: toStr(r.id), week: toStr(r.week), name: toStr(r.name), mime: toStr(r.mime), w: toInt(r.w), h: toInt(r.h),
+      by: toStr(r.by), owner: toStr(r.owner), created_at: toStr(r.created_at), deleted: truthy(r.deleted) ? 1 : 0 };
+  }
+  function refMeta(store) {
+    var rows = store.head ? store.head('strive_ref', REF_META_COLS) : store.all('strive_ref');
+    return rows.map(normRef).filter(function (r) { return r.id && !r.deleted; });
+  }
+  // 送られてきた画像のデータ(data URL)を確かめて、セルに分けた行の部分を返す
+  function shotCells(data) {
+    var m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+\/]+=*)$/.exec(toStr(data));
+    if (!m) throw fail('bad_request', '画像の形式が読めません(PNG・JPEG・WebP)');
+    var b64 = m[2];
+    if (b64.length > IMAGE_PARTS * IMAGE_CHUNK) throw fail('too_large', '画像が大きすぎます');
+    var cells = { mime: m[1] };
+    for (var i = 0; i < IMAGE_PARTS; i++) {
+      var c = b64.slice(i * IMAGE_CHUNK, (i + 1) * IMAGE_CHUNK);
+      cells['d' + i] = c ? '~' + c : '';
+    }
+    return cells;
+  }
+  // 元のファイルの指紋を確かめる。同じ画像が、いま残っている本人の分か比較用にあれば止める。指紋がなければ確かめない('' を返す)
+  var KIND_NAME = { patient: '本人の StrivePD', ref: '比較用(記録する人)の StrivePD' };
+  function checkShotHash(store, hash, kind) {
+    hash = toStr(hash).toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hash)) return '';
+    var rows = store.all('shot_hash').filter(function (r) { return toStr(r.hash) === hash; });
+    if (!rows.length) return hash;
+    var live = {};
+    striveMeta(store).forEach(function (r) { live['patient:' + r.id] = 1; });
+    refMeta(store).forEach(function (r) { live['ref:' + r.id] = 1; });
+    for (var i = 0; i < rows.length; i++) {
+      var k = toStr(rows[i].kind);
+      if (!live[k + ':' + toStr(rows[i].id)]) continue; // 消した画像の指紋は気にしない
+      if (k === kind) throw fail('duplicate', '同じ画像がもう入っています');
+      throw fail('mixed', 'この画像は' + (KIND_NAME[k] || k) + ' に入っています。' + KIND_NAME[kind] + ' には入れられません');
+    }
+    return hash;
+  }
+  function weekStart(ds) { return addDays(ds, -((dowOf(ds) + 6) % 7)); } // その日を含む週(月〜日)の月曜日
   function normStrive(r) {
     return { id: toStr(r.id), week: toStr(r.week), name: toStr(r.name), mime: toStr(r.mime), w: toInt(r.w), h: toInt(r.h),
       by: toStr(r.by), created_at: toStr(r.created_at), deleted: truthy(r.deleted) ? 1 : 0 };
@@ -566,28 +628,126 @@ var Core = (function () {
   // 送ってもらう週: きょうまでで、いちばん近い日曜日に終わる 1 週間(月曜〜日曜)。値はその月曜日。
   // 日曜日ならその日までの週、月曜〜土曜なら前の週
   function striveWeek(today) { return addDays(today, -dowOf(today) - 6); }
+  // あとから足せる週か(月曜日で、送ってもらう週から STRIVE_BACK 週間前まで)
+  function striveWeekOk(week, target) {
+    return isDateStr(week) && dowOf(week) === 1 && week <= target && week >= addDays(target, -7 * (STRIVE_BACK - 1));
+  }
+  // 週ごとに順番に選ぶ(1 週ずつずれる)。list が空なら null
+  function weekPick(list, week) {
+    if (!list || !list.length) return null;
+    var n = Math.floor(daysBetween('2026-01-05', week) / 7);
+    return list[((n % list.length) + list.length) % list.length];
+  }
+  function msgLines(v) { return toStr(v).split(/\r?\n/).map(function (x) { return x.trim(); }).filter(function (x) { return x; }); }
+  function stampsOf(s) { try { var o = s.strive_stamps ? JSON.parse(s.strive_stamps) : null; return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } }
   // 案内を出すか: 「出す」の設定で、まだ送り終わっていない週の、日曜日か「きょう出す」を押した日
+  // weeks_n = これまでに本人が届けてくれた週の数(本人のスタンプ帳の数。送ってもらう週は、送り終わってから数える。記録する人が足しただけの週は数えない)
+  // ask_msg = その週のお願いのことば、from = 記録する人の名前、stamp = その週に届けたお礼のスタンプ
   function striveStatus(store, s, env) {
     var today = env.today(), week = striveWeek(today);
     var on = s.strive_on === '1';
-    var base = { on: on, week: week, to: addDays(week, 6), full: STRIVE_FULL, sunday: dowOf(today) === 0, asked: s.strive_ask === today };
+    var base = { on: on, week: week, to: addDays(week, 6), full: STRIVE_FULL, sunday: dowOf(today) === 0, asked: s.strive_ask === today, back: STRIVE_BACK };
     var done = isDateStr(s.strive_done_week) && s.strive_done_week >= week;
-    var count = striveMeta(store).filter(function (r) { return r.week === week; }).length;
+    var stamps = stampsOf(s), seen = {}, count = 0;
+    striveMeta(store).forEach(function (r) { if (r.week === week) count++; if (r.by === 'patient') seen[r.week] = 1; });
+    Object.keys(stamps).forEach(function (w) { seen[w] = 1; });
     base.count = count; base.done = done;
     base.show = on && !done && (base.sunday || base.asked);
+    base.weeks_n = Object.keys(seen).filter(function (w) { return w < week || (w === week && (done || stamps[w])); }).length;
+    base.ask_msg = weekPick(msgLines(s.strive_ask_msg), week) || '';
+    base.from = supporterName(store, s);
+    base.stamp = stamps[week] || null;
+    // アップ画面: screen_before = きょうの案内に出す画面、screen_after = 送り終わったあとの画面(送り終わった週は、その時の組み合わせ)
+    base.screen_before = null; base.screen_after = null;
+    var sp = screenPick(s, today);
+    if (sp) {
+      base.screen_no = sp.no; base.screen_how = sp.how;
+      base.screen_before = screenPart(sp.set.before);
+      var after = sp.set.after, ano = sp.no, ds = doneScreenOf(s);
+      if (done && ds.week === week) {
+        var list = screensOf(s);
+        for (var i = 0; i < list.length; i++) if (list[i].id === ds.id) { after = list[i].after; ano = i + 1; }
+      }
+      base.screen_after = screenPart(after); base.screen_after_no = ano;
+    }
     return base;
   }
-  // お礼のスタンプの設定(JSON)を確かめて整える。空なら ''
+  // ---------- StrivePD のアップ画面(アップ前・アップ後の画像とことばの組み合わせ) ----------
+  var SCREEN_MAX = 20, SCREEN_IMGS = 4, SCREEN_DAYS_MAX = 500;
+  // 1 つの画面(画像は 4 つまで: 登録した画像 u:… ・ 内蔵の画像の名前 ・ 絵文字。ことばは 200 文字まで)
+  function screenPart(p) {
+    p = p && typeof p === 'object' ? p : {};
+    var imgs = (Array.isArray(p.images) ? p.images : []).map(function (x) { return toStr(x).trim(); })
+      .filter(function (x) { return x && x.length <= 300 && !/^data:/i.test(x) && !/[<>"]/.test(x); }).slice(0, SCREEN_IMGS);
+    return { images: imgs, message: toStr(p.message).replace(/\r\n?/g, '\n').trim().slice(0, 200) };
+  }
+  function screensOf(s) {
+    try { var a = s.strive_screens ? JSON.parse(s.strive_screens) : []; return Array.isArray(a) ? a.filter(function (x) { return x && /^s[a-z0-9]{1,15}$/.test(toStr(x.id)); }) : []; } catch (e) { return []; }
+  }
+  function screenDaysOf(s) { try { var o = s.strive_screen_days ? JSON.parse(s.strive_screen_days) : null; return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } }
+  function doneScreenOf(s) { try { var o = s.strive_done_screen ? JSON.parse(s.strive_done_screen) : null; return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } }
+  /* screen-pick:start — 指定のない週の組み合わせ。n 週で全部が 1 回ずつ出て、順番はランダム(週の番号から決まる)。
+   * 続けて同じにならないようにする。記録する人の画面(app.js)にも同じ計算があり、dev/test-api.js で同じ結果か確かめている */
+  function screenRng(seed) {
+    var x = (seed ^ 0x9e3779b9) >>> 0;
+    if (!x) x = 1;
+    return function () { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; };
+  }
+  function screenBag(cycle, n) {
+    var r = screenRng(cycle * 7919 + n * 104729 + 12345), a = [];
+    for (var i = 0; i < n; i++) a.push(i);
+    for (var j = n - 1; j > 0; j--) { var k = Math.floor(r() * (j + 1)); var t = a[j]; a[j] = a[k]; a[k] = t; }
+    return a;
+  }
+  function screenWeekIndex(week, n) {
+    if (n <= 1) return 0;
+    var p = week.split('-').map(Number);
+    var w = Math.floor(Math.round((Date.UTC(p[0], p[1] - 1, p[2]) - Date.UTC(2026, 0, 5)) / 86400000) / 7);
+    if (n === 2) return ((w % 2) + 2) % 2;
+    var k = ((w % n) + n) % n, c = (w - k) / n;
+    var a = screenBag(c, n);
+    if (a[0] === screenBag(c - 1, n)[n - 1]) { var t = a[0]; a[0] = a[1]; a[1] = t; }
+    return a[k];
+  }
+  /* screen-pick:end */
+  // その日に出す組み合わせ: カレンダーの指定があればそれ、なければ送ってもらう週(日曜日に切り替わる)ごとのランダム
+  function screenPick(s, day) {
+    var list = screensOf(s);
+    if (!list.length) return null;
+    var id = screenDaysOf(s)[day];
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return { set: list[i], no: i + 1, how: 'day' };
+    var idx = screenWeekIndex(striveWeek(day), list.length);
+    return { set: list[idx], no: idx + 1, how: 'week' };
+  }
+  // お礼のスタンプの設定(JSON)を確かめて整える。空なら ''。
+  // { list: [{ type, label, image }], message } の形にする(前の版の 1 つだけの形 { type, label, image, message } も受け取る)
+  var THANKS_MAX = 8;
   function thanksJson(v) {
     var t = v;
     if (typeof t === 'string') {
       if (!t.trim()) return '';
       try { t = JSON.parse(t); } catch (e) { throw fail('bad_request', 'お礼のスタンプの設定が読めません'); }
     }
-    if (!t || typeof t !== 'object' || !isReactionType(t.type)) throw fail('bad_request', 'お礼のスタンプの種類が不正です');
-    return JSON.stringify({ type: String(t.type), label: toStr(t.label).trim().slice(0, 30), image: toStr(t.image).slice(0, 300), message: toStr(t.message).trim().slice(0, 200) });
+    if (!t || typeof t !== 'object') throw fail('bad_request', 'お礼のスタンプの種類が不正です');
+    var src = Array.isArray(t.list) ? t.list : [t];
+    var seen = {}, list = [];
+    src.forEach(function (x) {
+      if (!x || typeof x !== 'object' || !isReactionType(x.type)) throw fail('bad_request', 'お礼のスタンプの種類が不正です');
+      if (seen[x.type] || list.length >= THANKS_MAX) return;
+      seen[x.type] = 1;
+      list.push({ type: String(x.type), label: toStr(x.label).trim().slice(0, 30), image: toStr(x.image).slice(0, 300) });
+    });
+    if (!list.length) return '';
+    return JSON.stringify({ list: list, message: msgLines(t.message).map(function (x) { return x.slice(0, 120); }).slice(0, 12).join('\n') });
   }
-  function thanksOf(s) { try { var t = s.strive_thanks ? JSON.parse(s.strive_thanks) : null; return t && isReactionType(t.type) ? t : null; } catch (e) { return null; } }
+  function thanksOf(s) {
+    try {
+      var t = s.strive_thanks ? JSON.parse(s.strive_thanks) : null;
+      if (!t || typeof t !== 'object') return null;
+      var list = (Array.isArray(t.list) ? t.list : [t]).filter(function (x) { return x && isReactionType(x.type); });
+      return list.length ? { list: list, message: toStr(t.message) } : null;
+    } catch (e) { return null; }
+  }
   // お礼のスタンプを届ける人の名前: 設定の「記録する人の名前」、なければ最後にログインした記録する人
   function supporterName(store, s) {
     var n = toStr(s.supporter_name).trim();
@@ -596,22 +756,35 @@ var Core = (function () {
       .sort(function (a, b) { return toStr(a.created_at) < toStr(b.created_at) ? 1 : -1; });
     return ds.length ? toStr(ds[0].name).trim() : '家族';
   }
-  // 送り終わった印を付ける。本人が送り終えた時は、お礼のスタンプを「ひとこと」として届ける
+  // 送り終わった印を付ける(送ってもらう週の時)。本人が送り終えた時は、お礼のスタンプを「ひとこと」として届け、
+  // スタンプ帳の控え(strive_stamps)に残す。スタンプとことばは週ごとに順番に選ぶ
   // (絵とことばは、いまの「ひとことの種類」にあればそれを、なければ選んだ時の控えを使う)
-  function finishStrive(store, s, env, device, week) {
-    setSetting(store, 'strive_done_week', week);
-    s.strive_done_week = week;
+  function finishStrive(store, s, env, device, week, isTarget) {
+    if (isTarget) {
+      setSetting(store, 'strive_done_week', week); s.strive_done_week = week;
+      var sp = screenPick(s, env.today()); // アップ後の画面は、送り終えた時に出ていた組み合わせのままにする
+      if (sp) { s.strive_done_screen = JSON.stringify({ week: week, id: sp.set.id }); setSetting(store, 'strive_done_screen', s.strive_done_screen); }
+    }
     var t = thanksOf(s);
     if (!t || device.role !== 'patient') return null;
-    var label = toStr(t.label), image = toStr(t.image);
+    var stamps = stampsOf(s);
+    if (stamps[week]) return null; // その週のお礼はもう届けた
+    var pick = weekPick(t.list, week);
+    var label = toStr(pick.label), image = toStr(pick.image);
     try {
       var cfg = s.image_config ? JSON.parse(s.image_config) : null;
-      var cur = cfg && Array.isArray(cfg.reactions) ? findOne(cfg.reactions, 'id', t.type) : null;
+      var cur = cfg && Array.isArray(cfg.reactions) ? findOne(cfg.reactions, 'id', pick.type) : null;
       if (cur) { label = toStr(cur.label) || label; image = toStr(cur.image); }
     } catch (e) { /* 控えを使う */ }
-    var row = { id: env.uuid(), date: env.today(), from_name: supporterName(store, s), type: t.type, message: toStr(t.message).slice(0, 200),
+    var message = (weekPick(msgLines(t.message), week) || '').slice(0, 200);
+    var row = { id: env.uuid(), date: env.today(), from_name: supporterName(store, s), type: pick.type, message: message,
       seen: 0, created_at: env.now(), label: label.slice(0, 30), image: image.slice(0, 300) };
     store.insert('reaction', row);
+    stamps[week] = { type: row.type, label: row.label, image: row.image, message: message, from: row.from_name, at: row.created_at };
+    var keys = Object.keys(stamps).sort();
+    while (keys.length > STRIVE_STAMP_KEEP) delete stamps[keys.shift()];
+    s.strive_stamps = JSON.stringify(stamps);
+    setSetting(store, 'strive_stamps', s.strive_stamps);
     return normReaction(row);
   }
   function startDate(s) { return isDateStr(s.start_date) ? s.start_date : ''; }
@@ -1255,6 +1428,7 @@ var Core = (function () {
     if ('weather_place' in s) s.weather_place = placeOf(s.weather_place);
     if ('strive_on' in s) s.strive_on = truthy(s.strive_on) ? '1' : '0';
     if ('strive_thanks' in s) s.strive_thanks = thanksJson(s.strive_thanks);
+    if ('strive_ask_msg' in s) s.strive_ask_msg = msgLines(s.strive_ask_msg).map(function (x) { return x.slice(0, 120); }).slice(0, 12).join('\n');
     if ('strive_ask' in s) {
       var ask = toStr(s.strive_ask).trim();
       if (ask && !isDateStr(ask)) throw fail('bad_request', '案内を出す日は 2026-11-22 の形です');
@@ -1405,28 +1579,33 @@ var Core = (function () {
     return { ok: true, settings: getSettings(store) };
   };
 
-  // ---------- StrivePD のスクショ(本人も記録する人も送れる。見る・消すのは記録する人だけ) ----------
-  // 1 枚ずつ送る。入るのは「送ってもらう週」(striveWeek)。その週が 8 枚になったら送り終わり
+  // ---------- StrivePD のスクショ(本人も記録する人も送れる・見られる。本人が消せるのは自分で送った 1 枚ずつ) ----------
+  // 1 枚ずつ送る。入るのは「送ってもらう週」(striveWeek)か、week で選んだ週(STRIVE_BACK 週間前まで)。
+  // その週が 8 枚になったら送り終わり(本人が送った時は、その週のお礼のスタンプが届く)
+  // 記録する人が本人の分に足す時は、送る前に「本人の画面です」と確かめたこと(confirm = 'patient')が要る
   actions.striveUpload = function (req, store, env, device) {
-    var m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+\/]+=*)$/.exec(toStr(req.data));
-    if (!m) throw fail('bad_request', '画像の形式が読めません(PNG・JPEG・WebP)');
-    var b64 = m[2];
-    if (b64.length > IMAGE_PARTS * IMAGE_CHUNK) throw fail('too_large', '画像が大きすぎます');
+    if (device.role === 'supporter' && req.confirm !== 'patient') throw fail('confirm_needed', '本人の StrivePD に足す時は、「本人の画面です」を確かめてから送ってください');
+    var cells = shotCells(req.data);
     var s = getSettings(store);
-    var week = striveWeek(env.today());
+    var target = striveWeek(env.today());
+    var week = target;
+    if (!isBlank(req.week) && req.week !== target) {
+      if (!striveWeekOk(req.week, target)) throw fail('bad_request', 'この週には足せません(' + STRIVE_BACK + '週間前までの、月曜日から始まる週)');
+      week = req.week;
+    }
     var all = striveMeta(store);
     if (all.length >= STRIVE_MAX) throw fail('too_many', '保存できる枚数がいっぱいです(記録する人が「一覧」で古い週を消すと、また送れます)');
     var n = all.filter(function (r) { return r.week === week; }).length;
     if (n >= STRIVE_WEEK_MAX) throw fail('too_many', 'この週の分は ' + STRIVE_WEEK_MAX + ' 枚までです');
-    var row = { id: env.uuid(), week: week, name: toStr(req.name).trim().slice(0, 40), mime: m[1], w: toInt(req.w), h: toInt(req.h),
+    var hash = checkShotHash(store, req.hash, 'patient');
+    var row = { id: env.uuid(), week: week, name: toStr(req.name).trim().slice(0, 40), mime: cells.mime, w: toInt(req.w), h: toInt(req.h),
       by: device.role, created_at: env.now(), deleted: 0 };
-    for (var i = 0; i < IMAGE_PARTS; i++) {
-      var c = b64.slice(i * IMAGE_CHUNK, (i + 1) * IMAGE_CHUNK);
-      row['d' + i] = c ? '~' + c : '';
-    }
+    for (var i = 0; i < IMAGE_PARTS; i++) row['d' + i] = cells['d' + i];
     store.insert('strive', row);
-    var done = isDateStr(s.strive_done_week) && s.strive_done_week >= week;
-    var thanks = !done && n + 1 >= STRIVE_FULL ? finishStrive(store, s, env, device, week) : null;
+    if (hash) store.insert('shot_hash', { hash: hash, kind: 'patient', id: row.id, created_at: row.created_at });
+    var isTarget = week === target;
+    var finished = isTarget ? isDateStr(s.strive_done_week) && s.strive_done_week >= week : (n >= STRIVE_FULL || !!stampsOf(s)[week]);
+    var thanks = !finished && n + 1 >= STRIVE_FULL ? finishStrive(store, s, env, device, week, isTarget) : null;
     return { ok: true, item: normStrive(row), strive: striveStatus(store, s, env), thanks: thanks };
   };
 
@@ -1436,15 +1615,15 @@ var Core = (function () {
     var st = striveStatus(store, s, env);
     if (st.done) return { ok: true, strive: st, thanks: null };
     if (!st.count) throw fail('bad_request', 'まだ 1 枚も届いていません');
-    var thanks = finishStrive(store, s, env, device, st.week);
+    var thanks = finishStrive(store, s, env, device, st.week, true);
     return { ok: true, strive: striveStatus(store, s, env), thanks: thanks };
   };
 
-  // 届いたスクショの一覧(画像のデータは入れない。古い順)
+  // 届いたスクショの一覧(画像のデータは入れない。古い順)と、本人に届けたお礼のスタンプの控え
   actions.striveList = function (req, store, env, device) {
     var s = getSettings(store);
     var items = striveMeta(store).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
-    return { ok: true, items: items, strive: striveStatus(store, s, env) };
+    return { ok: true, items: items, stamps: stampsOf(s), strive: striveStatus(store, s, env) };
   };
 
   actions.getStrive = function (req, store, env, device) {
@@ -1458,9 +1637,18 @@ var Core = (function () {
   };
 
   // 1 枚(id)か、1 週間分(week = 月曜日)を消す。データの列を空にして、行は「消した」印で残す
+  // 本人が消せるのは、自分で送った 1 枚ずつだけ(まちがえて選んだ写真を消せるように)
   actions.striveDelete = function (req, store, env, device) {
     var patch = { deleted: 1 };
     for (var i = 0; i < IMAGE_PARTS; i++) patch['d' + i] = '';
+    if (device.role === 'patient') {
+      var oid = toStr(req.id);
+      var one = oid ? (store.find ? store.find('strive', 'id', oid) : findOne(store.all('strive'), 'id', oid)) : null;
+      if (!one || truthy(one.deleted)) throw fail('not_found', '画像が見つかりません');
+      if (toStr(one.by) !== 'patient') throw fail('forbidden', 'この画像は消せません');
+      store.update('strive', 'id', oid, patch);
+      return { ok: true, deleted: 1 };
+    }
     var ids = [];
     if (isDateStr(req.week)) ids = striveMeta(store).filter(function (r) { return r.week === req.week; }).map(function (r) { return r.id; });
     else if (toStr(req.id)) ids = [toStr(req.id)];
@@ -1471,14 +1659,92 @@ var Core = (function () {
     return { ok: true, deleted: n };
   };
 
+  // ---------- StrivePD のアップ画面を保存する(組み合わせ screens と、カレンダーの指定 days) ----------
+  // screens を送ると全部入れ替える。days は送らなければ今のまま(消した組み合わせの日と、60 日より前の日は落とす)
+  actions.saveScreens = function (req, store, env, device) {
+    var s = getSettings(store);
+    var list = screensOf(s);
+    if ('screens' in req) {
+      if (!Array.isArray(req.screens)) throw fail('bad_request', 'screens が不正です');
+      if (req.screens.length > SCREEN_MAX) throw fail('too_many', 'アップ画面の組み合わせは ' + SCREEN_MAX + ' 種類までです');
+      var seen = {};
+      list = req.screens.map(function (x) {
+        var id = toStr(x && x.id);
+        if (!/^s[a-z0-9]{1,15}$/.test(id) || seen[id]) throw fail('bad_request', '組み合わせの id が不正です');
+        seen[id] = 1;
+        return { id: id, before: screenPart(x.before), after: screenPart(x.after) };
+      });
+      setSetting(store, 'strive_screens', list.length ? JSON.stringify(list) : '');
+    }
+    var days = 'days' in req ? req.days : screenDaysOf(s);
+    if (!days || typeof days !== 'object' || Array.isArray(days)) throw fail('bad_request', 'days が不正です');
+    var ids = {};
+    list.forEach(function (x) { ids[x.id] = 1; });
+    var from = addDays(env.today(), -60);
+    var keys = Object.keys(days).filter(function (d) { return isDateStr(d) && d >= from && ids[toStr(days[d])]; }).sort();
+    if (keys.length > SCREEN_DAYS_MAX) throw fail('too_many', 'カレンダーで指定できるのは ' + SCREEN_DAYS_MAX + ' 日までです');
+    var out = {};
+    keys.forEach(function (d) { out[d] = toStr(days[d]); });
+    setSetting(store, 'strive_screen_days', keys.length ? JSON.stringify(out) : '');
+    return { ok: true, settings: getSettings(store) };
+  };
+
+  // ---------- 比較用: 記録する人自身の StrivePD のスクショ(記録する人だけ。本人の分とは別のシート) ----------
+  // 送る前に「私のスクショです」と確かめたこと(confirm = 'self')が要る。週は、送ってもらう週の 8 週間前から、きょうを含む週まで
+  actions.refUpload = function (req, store, env, device) {
+    if (req.confirm !== 'self') throw fail('confirm_needed', '比較用に入れる時は、「私の StrivePD の画面です」を確かめてから送ってください');
+    var cells = shotCells(req.data);
+    var target = striveWeek(env.today()), cur = weekStart(env.today());
+    var week = isBlank(req.week) ? target : req.week;
+    if (!(isDateStr(week) && dowOf(week) === 1 && week <= cur && week >= addDays(target, -7 * (STRIVE_BACK - 1)))) {
+      throw fail('bad_request', 'この週には入れられません(' + STRIVE_BACK + '週間前から今週までの、月曜日から始まる週)');
+    }
+    var all = refMeta(store);
+    if (all.length >= REF_MAX) throw fail('too_many', '比較用の画像がいっぱいです(「一覧」で古い週を消すと、また入れられます)');
+    if (all.filter(function (r) { return r.week === week; }).length >= REF_WEEK_MAX) throw fail('too_many', 'この週の分は ' + REF_WEEK_MAX + ' 枚までです');
+    var hash = checkShotHash(store, req.hash, 'ref');
+    var row = { id: env.uuid(), week: week, name: toStr(req.name).trim().slice(0, 40), mime: cells.mime, w: toInt(req.w), h: toInt(req.h),
+      by: device.role, owner: toStr(req.owner).trim().slice(0, 30) || device.name, created_at: env.now(), deleted: 0 };
+    for (var i = 0; i < IMAGE_PARTS; i++) row['d' + i] = cells['d' + i];
+    store.insert('strive_ref', row);
+    if (hash) store.insert('shot_hash', { hash: hash, kind: 'ref', id: row.id, created_at: row.created_at });
+    return { ok: true, item: normRef(row) };
+  };
+  // 比較用の一覧(画像のデータは入れない。古い順)。target = 送ってもらう週、cur = きょうを含む週、back = さかのぼれる週の数
+  actions.refList = function (req, store, env, device) {
+    var items = refMeta(store).sort(function (a, b) { return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0; });
+    return { ok: true, items: items, target: striveWeek(env.today()), cur: weekStart(env.today()), back: STRIVE_BACK };
+  };
+  actions.getRef = function (req, store, env, device) {
+    var id = toStr(req.id);
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(id)) throw fail('bad_request', 'id が不正です');
+    var r = store.find ? store.find('strive_ref', 'id', id) : findOne(store.all('strive_ref'), 'id', id);
+    if (!r || truthy(r.deleted)) throw fail('not_found', '画像が見つかりません');
+    var b64 = '';
+    for (var i = 0; i < IMAGE_PARTS; i++) b64 += toStr(r['d' + i]).replace(/^~/, '');
+    return { ok: true, id: id, mime: toStr(r.mime), data: 'data:' + toStr(r.mime) + ';base64,' + b64 };
+  };
+  actions.refDelete = function (req, store, env, device) {
+    var patch = { deleted: 1 };
+    for (var i = 0; i < IMAGE_PARTS; i++) patch['d' + i] = '';
+    var ids = [];
+    if (isDateStr(req.week)) ids = refMeta(store).filter(function (r) { return r.week === req.week; }).map(function (r) { return r.id; });
+    else if (toStr(req.id)) ids = [toStr(req.id)];
+    else throw fail('bad_request', 'id か week が必要です');
+    var n = 0;
+    ids.forEach(function (id) { if (store.update('strive_ref', 'id', id, patch)) n++; });
+    if (!n && !isDateStr(req.week)) throw fail('not_found', '画像が見つかりません');
+    return { ok: true, deleted: n };
+  };
+
   // 役割ごとに許可するアクション。
-  // patient(本人): くまの部屋を見る・ひとことに「ありがとう」・連携の同意・StrivePD のスクショを送ることだけ。記録は読めない
+  // patient(本人): くまの部屋を見る・ひとことに「ありがとう」・連携の同意・StrivePD のスクショを送る/見る/自分の分を消すことだけ。記録は読めない
   // health(ショートカットの連携キー): 健康データを送ることだけ
   var ALLOW = {
-    patient:   ['me', 'room', 'seenReactions', 'consentHealth', 'getImage', 'striveUpload', 'striveDone'],
+    patient:   ['me', 'room', 'seenReactions', 'consentHealth', 'getImage', 'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete'],
     supporter: ['me', 'state', 'saveObs', 'addMemo', 'updateMemo', 'deleteMemo', 'react', 'reactions', 'getSettings', 'saveSettings', 'report',
                 'createKey', 'consentHealth', 'getImage', 'uploadImage', 'deleteImage', 'saveImageConfig', 'saveWeather',
-                'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete'],
+                'striveUpload', 'striveDone', 'striveList', 'getStrive', 'striveDelete', 'refUpload', 'refList', 'getRef', 'refDelete', 'saveScreens'],
     health:    ['health', 'need']
   };
 
@@ -1497,5 +1763,5 @@ var Core = (function () {
     }
   }
 
-  return { VERSION: VERSION, TABLES: TABLES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, handle: handle, addDays: addDays, summarizeNight: summarizeNight };
+  return { VERSION: VERSION, TABLES: TABLES, DEFAULT_SETTINGS: DEFAULT_SETTINGS, handle: handle, addDays: addDays, summarizeNight: summarizeNight, screenWeekIndex: screenWeekIndex };
 })();

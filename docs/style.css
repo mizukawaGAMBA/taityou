@@ -462,6 +462,86 @@ ul.strive-weeks { list-style: none; margin: 0 0 10px; padding: 0; display: grid;
 .thanks-preview { margin-top: 4px; }
 .thanks-preview .bubble { margin-top: 4px; }
 .thanks-preview .bubble::before { display: none; }
+/* StrivePD: 本人へのお願いのことば、案内の日でない時の小さな入口、本人のスタンプ帳と「たす」 */
+.bubble.ask-msg { margin-bottom: 12px; font-size: 1rem; }
+.bubble.ask-msg::before, .bubble.stamp-msg::before { display: none; }
+.bubble.stamp-msg { margin-top: 10px; }
+.card.strive-ask.pat .btn.ghost { margin-top: 6px; }
+.card.strive-mini { padding: 4px; }
+.strive-mini-btn { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 60px; padding: 8px 12px; border-radius: 12px; text-align: left; color: var(--ink); }
+.strive-mini-btn b { display: block; font-size: 1rem; }
+.strive-mini-btn small { display: block; color: var(--ink-2); font-size: 0.85rem; margin-top: 2px; }
+.strive-mini-btn .remoji { font-size: 1.9rem; line-height: 1; width: 40px; text-align: center; flex: none; }
+.strive-mini-btn .rimg { width: 40px; height: 40px; object-fit: contain; flex: none; }
+.pstrive .pbox { border-top: 1px solid var(--line); padding: 12px 0 4px; }
+.pstrive .pbox h4 { margin: 0 0 6px; font-size: 0.98rem; }
+.pstrive .pbox p.small { line-height: 1.55; margin-bottom: 8px; }
+.stamp-grid .cell { min-height: 76px; }
+.week-chips .chip-btn { text-align: left; }
+.week-chips .chip-btn small { display: block; font-size: 0.72rem; font-weight: 600; color: var(--ink-2); }
+.strive-week .rimg.mini { width: 28px; height: 28px; object-fit: contain; flex: none; }
+.strive-week .remoji.mini { font-size: 1.25rem; flex: none; }
+.strive-week small.muted { font-weight: 500; }
+/* 比較用: 記録する人自身の StrivePD(本人の分=はちみつ色と分けて、青で見せる)と、足す前の確かめのシート */
+.card.ref-card { box-shadow: var(--shadow), inset 4px 0 0 var(--blue); }
+.tag-ref { display: inline-block; background: var(--blue-soft); color: #2E5C9E; border-radius: 999px; padding: 1px 8px; font-size: 0.78rem; font-weight: 700; vertical-align: middle; }
+.btn.outline.ref { border-color: #A9C4EC; color: #2E5C9E; }
+.btn.primary.ref { background: var(--blue); color: #fff; box-shadow: 0 3px 0 #2E5C9E; }
+.strive-prog.ref { background: var(--blue-soft); }
+.upc-band { margin: -2px 0 8px; border-radius: 10px; padding: 6px 10px; font-weight: 700; font-size: 0.9rem; }
+.upc.pat .upc-band { background: var(--honey-soft); color: #7A5410; }
+.upc.ref .upc-band { background: var(--blue-soft); color: #2E5C9E; }
+.upc p.small { line-height: 1.55; }
+.confirm-check { display: flex; gap: 10px; align-items: flex-start; padding: 12px; border: 2px solid var(--line); border-radius: 12px; margin: 14px 0 10px; font-weight: 600; line-height: 1.45; cursor: pointer; }
+.confirm-check input { width: 24px; height: 24px; flex: none; margin: 0; accent-color: var(--brand); }
+.upc.ref .confirm-check:has(input:checked) { border-color: var(--blue); background: var(--blue-soft); }
+.upc.pat .confirm-check:has(input:checked) { border-color: var(--honey-dark); background: var(--honey-soft); }
+.btn[disabled] { opacity: 0.5; box-shadow: none; }
+/* StrivePD のアップ画面: 画像を 4 つまで並べる(本人の案内・アップ後のカード・作る画面の見本) */
+.scr-vis { display: grid; gap: 8px; margin: 2px 0 12px; align-items: center; justify-items: center; }
+.scr-vis.n2, .scr-vis.n4 { grid-template-columns: 1fr 1fr; }
+.scr-vis.n3 { grid-template-columns: 1fr 1fr 1fr; }
+.scr-vis .scr-cell { width: 100%; display: flex; align-items: center; justify-content: center; min-height: 48px; }
+.scr-vis img { width: 100%; object-fit: contain; border-radius: 12px; display: block; }
+.scr-vis.n1 img { max-height: 240px; }
+.scr-vis.n2 img { max-height: 170px; }
+.scr-vis.n3 img { max-height: 120px; }
+.scr-vis.n4 img { max-height: 130px; }
+.scr-emoji { font-size: 3rem; line-height: 1.15; }
+.scr-vis.n1 .scr-emoji { font-size: 5rem; }
+.card.strive-after { padding: 16px 16px 8px; box-shadow: var(--shadow), inset 4px 0 0 var(--pink); }
+.card.strive-after .strive-mini-btn { padding: 6px 2px; min-height: 52px; }
+ul.scr-list { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; }
+.scr-row { display: flex; align-items: center; gap: 8px; width: 100%; background: var(--bg); border-radius: 12px; padding: 8px 10px; text-align: left; font-size: 0.85rem; line-height: 1.45; }
+.scr-no { font-variant-numeric: tabular-nums; min-width: 2.2em; }
+.scr-th { flex: none; width: 38px; text-align: center; }
+.scr-th .rimg { width: 36px; height: 36px; object-fit: contain; }
+.scr-th .remoji { font-size: 1.5rem; }
+.scr-today { background: var(--honey-soft); border-radius: 10px; padding: 6px 10px; margin-bottom: 8px; }
+.scr-part { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.scr-part h4 { margin: 0 0 4px; font-size: 0.98rem; }
+.scr-imgs { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+.scr-img { position: relative; width: 72px; height: 72px; background: var(--bg); border-radius: 12px; display: flex; align-items: center; justify-content: center; }
+.scr-img .rimg { width: 60px; height: 60px; object-fit: contain; }
+.scr-img .remoji { font-size: 2rem; }
+.scr-x { position: absolute; top: -8px; right: -8px; width: 28px; height: 28px; border-radius: 50%; background: var(--ink); color: #fff; font-size: 0.95rem; line-height: 28px; text-align: center; }
+.scr-add { width: 72px; height: 72px; border-radius: 12px; border: 2px dashed var(--line); color: var(--brand); font-weight: 700; font-size: 0.85rem; display: flex; flex-direction: column; align-items: center; justify-content: center; background: transparent; }
+.scr-add small { font-weight: 500; color: var(--muted); }
+.scr-picker { background: var(--bg); border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+.scr-picker .cell { background: var(--card); }
+.scr-mock { background: var(--bg); border-radius: 12px; padding: 10px; margin-top: 6px; }
+.scr-mock .scr-vis { margin-top: 6px; }
+.scr-mock .bubble { margin-top: 4px; }
+.scal-d small { position: absolute; left: 0; right: 0; bottom: 3px; font-size: 0.62rem; line-height: 1; text-align: center; }
+.scal-d small.rnd { color: var(--muted); font-weight: 600; }
+.scal-d small.fix { color: var(--brand); font-weight: 800; }
+.scal-d.fixed { background: var(--pink-soft); }
+.scal-d.rng { box-shadow: inset 0 0 0 2px var(--brand); background: var(--honey-soft); }
+.scal-panel { background: var(--bg); border-radius: 12px; padding: 10px; margin-top: 10px; }
+.scal-sets .cell { min-height: 64px; padding: 6px 2px; background: var(--card); }
+.scal-legend b.fix { color: var(--brand); }
+.scal-legend b.rnd { color: var(--muted); }
+.upc .btn { width: 100%; }
 /* 起きた時刻・布団に入った時刻を入れていない日の代わり(iPhone の睡眠の時刻) */
 table.grid .auto { color: var(--muted); font-style: italic; }
 .help.auto-hint b { color: var(--ink-2); }
